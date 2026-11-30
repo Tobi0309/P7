@@ -6,6 +6,8 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node, SetParameter
 from ament_index_python.packages import get_package_share_directory
 
+from P7_launch.ros2top_launch import register_process
+
 
 def generate_launch_description():
     # Every node below (also in included launch files) follows /clock when
@@ -33,6 +35,7 @@ def generate_launch_description():
     world_to_camera_init = Node(
         package="tf2_ros",
         executable="static_transform_publisher",
+        name="world_to_camera_init_tf",  # fixed name (default is random) for ros2top / GUI
         arguments=[
             "0", "0", "0",
             "0", "0", "2.74889357",
@@ -44,6 +47,7 @@ def generate_launch_description():
     camera_init_to_world_old = Node(
         package="tf2_ros",
         executable="static_transform_publisher",
+        name="camera_init_to_world_old_tf",  # fixed name (default is random) for ros2top / GUI
         arguments=[
             "0", "0", "0",
             "0", "0", "3.1415",
@@ -68,5 +72,10 @@ def generate_launch_description():
         set_use_sim_time,
         camera_init_to_world_old,
         world_to_camera_init,
-        robot_state_publisher
+        robot_state_publisher,
+        # ros2top: prebuilt nodes, registered by PID from here.
+        *register_process(world_to_camera_init, '/world_to_camera_init_tf', 'Static TF world -> camera_init'),
+        *register_process(camera_init_to_world_old, '/camera_init_to_world_old_tf',
+                          'Static TF camera_init -> world_old'),
+        *register_process(robot_state_publisher, '/robot_state_publisher', 'Drone URDF TF'),
     ])

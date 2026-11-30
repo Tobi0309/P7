@@ -10,6 +10,7 @@ endif()
 
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(ros2top REQUIRED)  # ros2top node monitor (header-only)
 find_package(octomap REQUIRED)
 find_package(octomap_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
@@ -30,6 +31,10 @@ target_compile_features(floor_height_map_node PUBLIC cxx_std_17)
 target_include_directories(floor_height_map_node PRIVATE ${OCTOMAP_INCLUDE_DIRS})
 target_link_libraries(floor_height_map_node ${OCTOMAP_LIBRARIES})
 ament_target_dependencies(floor_height_map_node rclcpp octomap_msgs sensor_msgs)
+
+# ros2top registration (CPU/RAM/GPU monitoring)
+target_link_libraries(topdown_map_node ros2top::ros2top)
+target_link_libraries(floor_height_map_node ros2top::ros2top)
 
 install(TARGETS topdown_map_node floor_height_map_node DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY config DESTINATION share/${PROJECT_NAME})

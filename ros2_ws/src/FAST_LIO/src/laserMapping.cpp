@@ -43,6 +43,7 @@
 #include <Python.h>
 #include <so3_math.h>
 #include <rclcpp/rclcpp.hpp>
+#include <ros2top/ros2top.hpp>
 #include <Eigen/Core>
 #include "IMU_Processing.hpp"
 #include <nav_msgs/msg/odometry.hpp>
@@ -1202,7 +1203,17 @@ int main(int argc, char** argv)
 
     signal(SIGINT, SigHandle);
 
-    rclcpp::spin(std::make_shared<LaserMappingNode>());
+    auto node = std::make_shared<LaserMappingNode>();
+    // ros2top: register for CPU/RAM/GPU monitoring; heartbeat every 3 s, unregister on exit.
+    const std::string top_name = node->get_fully_qualified_name();
+    const bool top_registered = ros2top::register_node(
+        top_name, {{"description", "FAST-LIO LiDAR-inertial odometry and mapping"}, {"node_type", "lidar_inertial_odometry"}});
+    const auto top_heartbeat = node->create_wall_timer(
+        std::chrono::seconds(3), [top_name]() { ros2top::heartbeat(top_name); });
+    rclcpp::spin(node);
+    if (top_registered) {
+        ros2top::unregister_node(top_name);
+    }
 
     if (rclcpp::ok())
         rclcpp::shutdown();

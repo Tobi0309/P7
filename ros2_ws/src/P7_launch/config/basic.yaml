@@ -1,0 +1,155 @@
+# =================================================================================================
+#  P7 stack - BASIC configuration
+# =================================================================================================
+#
+# The parameters you will most often want to tune. Everything else is in advanced.yaml.
+#
+#   * Each parameter is set in exactly ONE of the two files (basic.yaml or advanced.yaml). The
+#     launch files refuse to start if a key appears in both, so there is never a hidden second
+#     value. To tune an advanced parameter, change it in advanced.yaml (or move it here).
+#   * All lengths are metres, angles degrees, times seconds (ROS time, i.e. /clock in sim).
+#   * Read by complete.launch.py, frontier_navigation.launch.py, locplan*.launch.py through
+#     P7_launch/stack_config.py. P7_launch is not symlink-installed: rebuild P7_launch
+#     (colcon build --packages-select P7_launch) after editing.
+#
+# Sections:  flight_height | frontier_segmentation | frontier_viewpoint_optimizer |
+#            frontier_viewpoint_selection | dsp | ego_planner | human_detection
+# =================================================================================================
+
+
+# -------------------------------------------------------------------------------------------------
+# Flight height. "Above ground" = above the floor height map (/floor_height_map). Where the floor
+# is unknown, the take-off level (z = 0) is used. These values are passed to every node that
+# needs them (DSP, frontier optimizer, frontier segmentation, goal converter) - set them only here.
+# -------------------------------------------------------------------------------------------------
+flight_height:
+  # Preferred flying height above ground. DSP prefers paths at this height (soft cost) and the
+  # frontier optimizer penalises viewpoints above it. Also the height of manual /goal clicks.
+  average_height: 3.0
+  # Hard limits above ground. DSP treats voxels outside [min, max] as occupied (the drone's own
+  # column is exempt so it can climb into the band); the optimizer only proposes viewpoints
+  # inside it. Note: a negative min_height means "no lower limit" in practice.
+  min_height: -0.5
+  max_height: 4.0
+  # Frontier segmentation ignores free voxels more than this above the floor, so the open sky
+  # above the canopy does not create huge frontiers. Keep it above max_height: the camera can
+  # look up at frontiers above the drone.
+  max_frontier_height: 6.5
+
+
+# -------------------------------------------------------------------------------------------------
+# Frontier segmentation: turns the camera-filtered OctoMap into frontier clusters (free voxels
+# next to unknown space). These decide how many frontiers exist and how big each one is.
+# -------------------------------------------------------------------------------------------------
+frontier_segmentation:
+  # Smallest frontier kept, in 0.5 m voxels (10 voxels ~ 2.5 m^2). Higher: fewer, larger, more
+  # reliable frontiers, but narrow gaps and small edges disappear (and their voxels are only
+  # reconsidered when the map next to them changes). Clusters under 2x this are never split.
+  min_frontier_voxels: 10
+  # A cluster is split along its main axis when its length/width ratio exceeds this. The most
+  # common split trigger for long strips (e.g. along a tree line). Lower: more, shorter goals.
+  max_elongation_ratio: 4.0
+  # A cluster is split when the DIAGONAL of its x/y bounding box exceeds this (12 m ~ a
+  # 8.5 x 8.5 m square). Lower: smaller, more local goals on large open edges.
+  max_width_m: 12.0
+
+
+# -------------------------------------------------------------------------------------------------
+# Frontier viewpoint optimizer: finds, per frontier, the camera pose that sees it best.
+#   score = frontier_area_weight * visible_area
+#         + new_volume_weight * min(unknown_volume_behind, 2 * visible_area)
+#         - altitude_bias_weight * max(0, height_above_ground - average_height)
+# A frontier voxel only counts as seen if every cell on the line of sight is known free.
+# -------------------------------------------------------------------------------------------------
+frontier_viewpoint_optimizer:
+  # Weight on visible frontier area [per m^2]. The main term of the score.
+  frontier_area_weight: 3.0
+  # Weight on unknown volume behind the frontier. Adds at most ~30 % on top of the area term.
+  new_volume_weight: 0.7
+  # Penalty per metre above average_height. Strong for small frontiers (score ~11 for 10 voxels),
+  # weak for big ones. Higher: viewpoints stay closer to the preferred height.
+  altitude_bias_weight: 2.0
+  # Camera range used for scoring. Should match the 10 m ray length of the coverage OctoMap.
+  max_range: 10.0
+  # Straight-line radius around the drone in which viewpoints must be reachable through known
+  # free space. Frontiers with all candidates beyond it get NO viewpoint: a hard exploration
+  # horizon. Higher: more distant frontiers, more compute per batch.
+  reachability_max_distance: 25.0
+
+
+# -------------------------------------------------------------------------------------------------
+# Frontier viewpoint selection: picks which viewpoint to fly to next (state machine, DSP costs).
+#   reward(v) = information_weight * optimizer_score(v) + gaussian_weight * exp(-r^2 / 2 sigma^2)
+#   each leg costs path_distance_weight * DSP path length (+ a small DSP cost term)
+# The best multi-stop route is searched, but only its first goal is flown; the goal is kept until
+# reached (or DSP fails / no progress), then a new batch is computed.
+# -------------------------------------------------------------------------------------------------
+frontier_viewpoint_selection:
+  # Scales the optimizer score only (not the Gaussian bonus).
+  information_weight: 1.0
+  # Penalty per metre of DSP path. Higher: nearest-first, short hops. Lower: chases high scores
+  # far away. The main counterweight to the Gaussian bonus.
+  path_distance_weight: 0.8
+  # Spatial Gaussian bonus: the strongest term (15 ~ the score of a 3-5 m^2 frontier).
+  #   viewpoint_mean: pulls towards the centre of all remaining viewpoints (outer ones last)
+  #   robot:          bonus for being close to the drone (adds to path_distance_weight)
+  #   fixed:          pulls towards gaussian_fixed_mean_x/y/z (advanced.yaml)
+  gaussian_mean_mode: fixed
+  gaussian_weight: 15.0
+  gaussian_sigma_xy: 8.0
+  # Route search: pairwise DSP costs are requested between the best N viewpoints (N*(N-1)
+  # edges, 56 for 8) before a goal is committed. The drone hovers while they come in
+  # (~5-15 s for 8). Lower: faster decisions, shorter look-ahead. <= 1: plain one-step choice.
+  pairwise_cost_candidates: 8
+  # Upper bound on that wait; after it the goal is committed with the costs known so far.
+  route_initial_pairwise_wait_seconds: 10.0
+  # Arrival: position AND yaw must be held this close. If the controller cannot reach the yaw,
+  # the drone never "arrives" and waits navigation_no_progress_timeout_seconds instead.
+  arrival_position_tolerance: 0.5
+  arrival_yaw_tolerance_deg: 10.0
+  # Dwell after arrival so the map can take in what the camera sees, before the next batch.
+  observation_settle_seconds: 2.0
+  # A goal without progress for this long is abandoned (and put on cooldown).
+  navigation_no_progress_timeout_seconds: 50.0
+  # Reached / failed goals are skipped for this long (by frontier id).
+  visited_frontier_cooldown_seconds: 30.0
+
+
+# -------------------------------------------------------------------------------------------------
+# DSP: global path planner on the camera-filtered OctoMap; feeds ego-planner a look-ahead goal.
+# -------------------------------------------------------------------------------------------------
+dsp:
+  # Hard clearance: voxels closer than this to an obstacle surface are treated as occupied.
+  obstacle_padding: 0.5
+  # How often the path is replanned [Hz].
+  plan_rate: 0.2
+  # How far along the path the look-ahead goal sent to ego-planner is [voxels of 0.5 m].
+  goal_voxels_ahead: 12
+
+
+# -------------------------------------------------------------------------------------------------
+# ego-planner: local trajectory planner (avoids obstacles in the raw LiDAR cloud).
+# -------------------------------------------------------------------------------------------------
+ego_planner:
+  # Speed and acceleration limits [m/s, m/s^2]. Applied to the planner, the optimizer and the
+  # B-spline feasibility check together.
+  max_vel: 1.2
+  max_acc: 0.5
+  # How far ahead the local trajectory is planned [m].
+  planning_horizon: 7.5
+  grid_map:
+    # Obstacle inflation in the horizontal plane [m] (vertical: obstacles_inflation_z).
+    obstacles_inflation: 0.36
+
+
+# -------------------------------------------------------------------------------------------------
+# YOLO human detection: ends the exploration (finish service) once a person is detected.
+# -------------------------------------------------------------------------------------------------
+human_detection:
+  # Detection confidence threshold [0..1].
+  conf: 0.6
+  # Number of consecutive frames with a detection before exploration is finished. Any class
+  # counts (including unknown_0), so raise this to be safer against false positives.
+  min_detections: 10
+  # Inference device: '0' = first GPU, 'cpu' = CPU.
+  device: '0'

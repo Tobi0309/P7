@@ -1,4 +1,5 @@
-// 2D floor height map from the full LiDAR OctoMap (/octomap_full, the map DSP plans on).
+// 2D floor height map from a full OctoMap (default /octomap_full; the stack uses the camera-FOV
+// filtered /octomap_full_filtered, the map DSP plans on).
 //
 // Floor per (x, y) column as DSP::buildHeightMap computes it (floor_map.hpp); columns without a
 // floor take the nearest column's floor.
@@ -18,6 +19,7 @@
 
 #include <octomap_msgs/msg/octomap.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <ros2top/ros2top.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 
@@ -123,7 +125,17 @@ private:
 
 int main(int argc, char **argv) {
     rclcpp::init(argc, argv);
-    rclcpp::spin(std::make_shared<FloorHeightMap>());
+    auto node = std::make_shared<FloorHeightMap>();
+    // ros2top: register for CPU/RAM/GPU monitoring; heartbeat every 3 s, unregister on exit.
+    const std::string top_name = node->get_fully_qualified_name();
+    const bool top_registered = ros2top::register_node(
+        top_name, {{"description", "2D floor height map from the OctoMap DSP plans on (DSP floor method)"}, {"node_type", "mapping"}});
+    const auto top_heartbeat = node->create_wall_timer(
+        std::chrono::seconds(3), [top_name]() { ros2top::heartbeat(top_name); });
+    rclcpp::spin(node);
+    if (top_registered) {
+        ros2top::unregister_node(top_name);
+    }
     rclcpp::shutdown();
     return 0;
 }

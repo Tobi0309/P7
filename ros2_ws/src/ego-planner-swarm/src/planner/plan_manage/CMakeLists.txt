@@ -14,6 +14,7 @@ endif()
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(ros2top REQUIRED)  # ros2top node monitor (header-only)
 find_package(geometry_msgs REQUIRED)
 find_package(quadrotor_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
@@ -80,6 +81,10 @@ ament_target_dependencies(traj_server
                           traj_utils cv_bridge pcl_conversions)
 
 # Install targets
+# ros2top registration (CPU/RAM/GPU monitoring)
+target_link_libraries(ego_planner_node ros2top::ros2top)
+target_link_libraries(traj_server ros2top::ros2top)
+
 install(
   TARGETS ego_planner_node traj_server
   DESTINATION lib/${PROJECT_NAME}

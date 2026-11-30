@@ -50,6 +50,7 @@ find_path(MATPLOTLIB_CPP_INCLUDE_DIRS "matplotlibcpp.h")
 # ROS dependencies
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(ros2top REQUIRED)  # ros2top node monitor (header-only)
 find_package(rclcpp_components REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
@@ -154,6 +155,11 @@ ament_target_dependencies(px4_odometry_bridge
 )
 
 # ---------------- Install --------------- #
+# ros2top registration (CPU/RAM/GPU monitoring)
+target_link_libraries(fastlio_mapping ros2top::ros2top)
+target_link_libraries(imu_propagation ros2top::ros2top)
+target_link_libraries(odometry_transformer ros2top::ros2top)
+
 install(TARGETS
   fastlio_mapping
   imu_propagation

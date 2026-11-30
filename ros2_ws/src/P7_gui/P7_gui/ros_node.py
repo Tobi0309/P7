@@ -57,6 +57,7 @@ class GuiNode(Node):
         self.max_jump = float(self.declare_parameter('max_position_jump', 5.0).value)
 
         self.lock = threading.Lock()
+        self.graph_lock = threading.Lock()  # graph queries from the Qt thread (Nodes tab)
         self.reset_trajectory()
         self.state = None
         self.state_received = None  # time.monotonic() of the last state message
@@ -313,6 +314,18 @@ class GuiNode(Node):
             if image is None or grid is None or image.shape[:2] != grid['classes'].shape:
                 return None
             return dict(grid, image=image, trees=list(self.topdown_trees), received=self.topdown_received)
+
+    def graph_node_names(self):
+        """Fully qualified names of all nodes on the graph (callable from the Qt thread).
+
+        rclpy guards the node handle internally; the extra lock just serialises concurrent GUI callers.
+        """
+        with self.graph_lock:
+            try:
+                pairs = self.get_node_names_and_namespaces()
+            except Exception:  # noqa: BLE001  (context shutting down)
+                return []
+        return sorted({(ns.rstrip('/') + '/' + name) for name, ns in pairs})
 
     def trajectory(self):
         with self.lock:

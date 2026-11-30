@@ -8,6 +8,7 @@ endif()
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(ros2top REQUIRED)  # ros2top node monitor (header-only)
 find_package(nav_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(px4_msgs REQUIRED)
@@ -23,6 +24,9 @@ ament_target_dependencies(px4_odometry_bridge
   px4_msgs
   tf2_ros
 )
+
+# ros2top registration (CPU/RAM/GPU monitoring)
+target_link_libraries(px4_odometry_bridge ros2top::ros2top)
 
 install(TARGETS px4_odometry_bridge
   DESTINATION lib/${PROJECT_NAME}

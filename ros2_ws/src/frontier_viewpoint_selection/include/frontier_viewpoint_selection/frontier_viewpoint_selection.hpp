@@ -22,6 +22,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace frontier_viewpoint_selection {
@@ -104,7 +105,7 @@ private:
     Vector gaussianMean() const;
     double gaussianBonus(uint32_t id) const;
     double viewpointReward(uint32_t id) const;
-    int verifiedPairwiseEdges(const std::vector<uint32_t> &ids) const;
+    std::pair<int, int> pairwiseEdgeProgress(const std::vector<uint32_t> &ids) const;
     bool canConsider(uint32_t id) const;
     void updateCostAnchor();
     void refreshQueries();
@@ -210,9 +211,8 @@ private:
     std::string gaussian_mean_mode_{"viewpoint_mean"};
     Vector gaussian_fixed_mean_{0.0, 0.0, 0.0};
     double route_visit_discount_{0.95};
-    double route_initial_wait_{3.0};
+    double route_initial_wait_{10.0};
     double route_corridor_width_{3.0};
-    int route_required_pairwise_edges_{1};
     int route_nearby_reserve_{2};
     int route_corridor_reserve_{2};
     double ranking_period_{3.0};

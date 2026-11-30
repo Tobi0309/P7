@@ -34,26 +34,30 @@ frontier_viewpoint_selection_node:
     gaussian_fixed_mean_z: 0.0
 
     # Bounded directed-route search uses DSP costs BETWEEN every pair in the
-    # pairwise shortlist. Reward at visit index k is discounted by factor^k.
+    # pairwise shortlist. Leg k (reward minus its path cost) is discounted by factor^k;
+    # only the first leg of the best route is flown, then everything is recomputed.
     # Explicitly consider nearby / straight-line-corridor intermediate stops.
     route_visit_discount: 0.95
     route_nearby_candidate_reserve: 2
     route_corridor_candidate_reserve: 2
     route_corridor_width_m: 3.0
-    # Once enough robot-to-viewpoint costs arrive, permit this wait to gather
-    # initial DSP pairwise edges before committing. No indefinite wait.
-    route_initial_pairwise_wait_seconds: 3.0
-    route_initial_required_pairwise_edges: 1
+    # After minimum_cost_coverage robot-to-viewpoint costs, the goal is committed once every
+    # pairwise DSP cost among the first pairwise_cost_candidates viewpoints is known or has
+    # failed (n*(n-1) edges, 56 for 8), or after this many seconds, whichever comes first.
+    route_initial_pairwise_wait_seconds: 10.0
 
     max_rank_candidates: 8
     pairwise_cost_candidates: 8
     minimum_cost_coverage: 3
     ranking_period_seconds: 3.0
-    path_cost_cache_ttl_seconds: 12.0
+    # Must outlast the pairwise wait, or robot-to-viewpoint costs expire before the commit.
+    path_cost_cache_ttl_seconds: 20.0
     pairwise_cost_cache_ttl_seconds: 90.0
     failed_path_retry_seconds: 10.0
     dsp_service_timeout_seconds: 4.0
-    dsp_request_interval_seconds: 0.15
+    # Minimum gap between PathCost requests (one in flight at a time; the next is sent as soon
+    # as the previous answer arrives).
+    dsp_request_interval_seconds: 0.05
     cost_origin_requery_distance: 1.5
     cost_key_quantization: 0.5
 

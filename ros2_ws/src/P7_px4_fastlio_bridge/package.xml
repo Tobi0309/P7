@@ -10,6 +10,8 @@
   <buildtool_depend>ament_cmake</buildtool_depend>
 
   <depend>rclcpp</depend>
+
+  <depend>ros2top</depend>
   <depend>nav_msgs</depend>
   <depend>geometry_msgs</depend>
   <depend>px4_msgs</depend>

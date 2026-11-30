@@ -12,6 +12,9 @@
   <exec_depend>fast_lio</exec_depend>
   <exec_depend>octomap_server</exec_depend>
   <exec_depend>dsp</exec_depend>
+  <exec_depend>ego_planner</exec_depend>
+  <exec_depend>frontier_viewpoint_optimizer</exec_depend>
+  <exec_depend>frontier_viewpoint_selection</exec_depend>
   <exec_depend>robot_state_publisher</exec_depend>
   <exec_depend>rviz2</exec_depend>
   <exec_depend>tf2_ros</exec_depend>
@@ -21,6 +24,7 @@
   <exec_depend>P7_topdown_map</exec_depend>
   <exec_depend>P7_gui</exec_depend>
   <exec_depend>P7_mapping</exec_depend>
+  <exec_depend>P7_human_detection</exec_depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>

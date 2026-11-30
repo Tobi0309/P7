@@ -145,6 +145,11 @@ def draw_density(fig, ax, cax, result, scale, colorbar_label):
     image = ax.imshow(shown, origin='lower', extent=(x_edges[0], x_edges[-1], y_edges[0], y_edges[-1]),
                       cmap=CMAP, norm=norm, interpolation='bilinear', zorder=1)
     cax.set_visible(True)
+    # fig.colorbar wraps cax's axes locator every call; restore the original first, or the wrappers
+    # nest once per redraw until drawing hits Python's recursion limit.
+    if not hasattr(cax, '_p7_orig_locator'):
+        cax._p7_orig_locator = cax.get_axes_locator()
+    cax.set_axes_locator(cax._p7_orig_locator)
     fig.colorbar(image, cax=cax, label=colorbar_label)
 
 

@@ -10,6 +10,7 @@
 #include <functional>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -24,6 +25,8 @@
 #include <octomap/OcTree.h>
 #include <octomap_msgs/conversions.h>
 #include <octomap_msgs/msg/octomap.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
+#include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <geometry_msgs/msg/point.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
@@ -134,6 +137,15 @@ public:
     // selector). Off: every map is segmented.
     on_demand_ = declare_parameter<bool>("on_demand", false);
     const auto request_topic = declare_parameter<std::string>("batch_request_topic", "/frontier_navigation/batch_request");
+    // Frontier height cap: a voxel more than max_frontier_height_above_ground [m] above the floor
+    // (organized PointCloud2 from P7_topdown_map floor_height_map_node) is never a frontier voxel,
+    // so open space above the trees does not form large frontiers. Empty topic: no cap.
+    floor_height_topic_ = declare_parameter<std::string>("floor_height_topic", "");
+    max_frontier_height_ = declare_parameter<double>("max_frontier_height_above_ground", 8.0);
+    // Floor [m] where the floor map has no value (take-off level in camera_init).
+    default_floor_height_ = declare_parameter<double>("default_floor_height", 0.0);
+    if (!(max_frontier_height_ > 0.0))
+      throw std::invalid_argument("max_frontier_height_above_ground must be > 0.");
 
     // Default ranges follow the selected sensor. Override explicitly if needed.
     if (min_range_ < 0.0)
@@ -146,6 +158,14 @@ public:
     tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
 
     sub_ = create_subscription<octomap_msgs::msg::Octomap>(input_topic_, rclcpp::QoS(1).transient_local(), std::bind(&FrontierSegmentationNode::mapReceived, this, std::placeholders::_1));
+    if (!floor_height_topic_.empty())
+    {
+      floor_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+          floor_height_topic_, rclcpp::QoS(1).reliable().transient_local(),
+          std::bind(&FrontierSegmentationNode::floorReceived, this, std::placeholders::_1));
+      RCLCPP_INFO(get_logger(), "Frontier voxels capped at %.2f m above the floor (%s).",
+                  max_frontier_height_, floor_height_topic_.c_str());
+    }
     if (on_demand_)
     {
       request_sub_ = create_subscription<std_msgs::msg::UInt32>(
@@ -213,6 +233,58 @@ private:
       max_width_ = std::min(max_width_, 2.0 * r);
       max_height_ = std::min(max_height_, 2.0 * r * std::tan(lidar_vfov_ * M_PI / 360.0));
     }
+  }
+
+  // Floor height map: organized cloud, width = nx, height = ny, index = y * nx + x, cell centres.
+  void floorReceived(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
+  {
+    if (msg->width < 2 || msg->height < 1)
+      return;
+    FloorMap floor;
+    floor.nx = static_cast<int>(msg->width);
+    floor.ny = static_cast<int>(msg->height);
+    floor.z.resize(static_cast<size_t>(floor.nx) * floor.ny);
+    sensor_msgs::PointCloud2ConstIterator<float> x(*msg, "x"), y(*msg, "y"), z(*msg, "z");
+    double x_first = 0.0, y_first = 0.0, x_second = 0.0;
+    for (size_t i = 0; i < floor.z.size(); ++i, ++x, ++y, ++z)
+    {
+      if (i == 0)
+      {
+        x_first = *x;
+        y_first = *y;
+      }
+      else if (i == 1)
+      {
+        x_second = *x;
+      }
+      floor.z[i] = *z;
+    }
+    floor.res = x_second - x_first;
+    if (!(floor.res > 1e-6))
+      return;
+    floor.x0 = x_first - 0.5 * floor.res;
+    floor.y0 = y_first - 0.5 * floor.res;
+    floor_ = std::move(floor);
+  }
+
+  // True if the voxel centre is more than max_frontier_height_above_ground above the floor.
+  bool aboveFrontierCap(const Voxel &voxel) const
+  {
+    if (floor_height_topic_.empty())
+      return false;
+    double floor = default_floor_height_;
+    if (floor_)
+    {
+      const int ix = static_cast<int>(std::floor((voxel.wx - floor_->x0) / floor_->res));
+      const int iy = static_cast<int>(std::floor((voxel.wy - floor_->y0) / floor_->res));
+      if (ix >= 0 && iy >= 0 && ix < floor_->nx && iy < floor_->ny)
+      {
+        const float z = floor_->z[static_cast<size_t>(iy) * floor_->nx + ix];
+        if (std::isfinite(z))
+          floor = z;
+      }
+    }
+    return voxel.wz - floor > max_frontier_height_;
   }
 
   void mapReceived(const octomap_msgs::msg::Octomap::SharedPtr msg)
@@ -386,8 +458,10 @@ private:
       for (const auto &voxel : published_segments_[i])
       {
         const int64_t key = key3(voxel.x, voxel.y, voxel.z);
-        if (dirty_keys.find(key) == dirty_keys.end() ||
-            isFrontierVoxel(voxel, *tree, current_occupancy))
+        // The height cap is checked for every voxel: the floor map can change without the OctoMap.
+        if (!aboveFrontierCap(voxel) &&
+            (dirty_keys.find(key) == dirty_keys.end() ||
+             isFrontierVoxel(voxel, *tree, current_occupancy)))
         {
           retained.push_back(voxel);
         }
@@ -627,6 +701,10 @@ private:
   bool isFrontierVoxel(const Voxel &voxel, const octomap::OcTree &tree,
                        const std::unordered_map<int64_t, bool> &occupancy) const
   {
+    // Not too far above the floor (height cap).
+    if (aboveFrontierCap(voxel))
+      return false;
+
     // A frontier voxel must itself be known and free.
     const int64_t own_key = key3(voxel.x, voxel.y, voxel.z);
     const auto own = occupancy.find(own_key);
@@ -962,6 +1040,17 @@ private:
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   rclcpp::Subscription<octomap_msgs::msg::Octomap>::SharedPtr sub_;
+  rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr floor_sub_;
+  struct FloorMap
+  {
+    double x0{0.0}, y0{0.0}, res{0.0};
+    int nx{0}, ny{0};
+    std::vector<float> z;
+  };
+  std::optional<FloorMap> floor_;
+  std::string floor_height_topic_;
+  double max_frontier_height_{8.0};
+  double default_floor_height_{0.0};
   rclcpp::Publisher<frontier_segmentation::msg::FrontierArray>::SharedPtr frontier_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
   rclcpp::TimerBase::SharedPtr marker_republish_timer_;

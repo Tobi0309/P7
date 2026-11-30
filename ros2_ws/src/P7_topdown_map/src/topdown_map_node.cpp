@@ -26,6 +26,7 @@
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <octomap_msgs/msg/octomap.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <ros2top/ros2top.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
@@ -313,7 +314,17 @@ private:
 
 int main(int argc, char **argv) {
     rclcpp::init(argc, argv);
-    rclcpp::spin(std::make_shared<TopdownMap>());
+    auto node = std::make_shared<TopdownMap>();
+    // ros2top: register for CPU/RAM/GPU monitoring; heartbeat every 3 s, unregister on exit.
+    const std::string top_name = node->get_fully_qualified_name();
+    const bool top_registered = ros2top::register_node(
+        top_name, {{"description", "2D top-down explored map and camera coverage"}, {"node_type", "visualisation"}});
+    const auto top_heartbeat = node->create_wall_timer(
+        std::chrono::seconds(3), [top_name]() { ros2top::heartbeat(top_name); });
+    rclcpp::spin(node);
+    if (top_registered) {
+        ros2top::unregister_node(top_name);
+    }
     rclcpp::shutdown();
     return 0;
 }

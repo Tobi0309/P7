@@ -7,6 +7,12 @@ from sensor_msgs_py import point_cloud2
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs.msg import CameraInfo
 from tf2_ros import Buffer, TransformException, TransformListener
+from rclpy.clock import Clock, ClockType
+
+try:  # optional: ros2top node monitor (pip package)
+	import ros2top
+except ImportError:
+	ros2top = None
 
 
 def quaternion_to_matrix(q):
@@ -128,10 +134,16 @@ class PointCloudFOVFilter(Node):
 def main(args=None):
 	rclpy.init(args=args)
 	node = PointCloudFOVFilter()
+	# ros2top: register for CPU/RAM/GPU monitoring; wall-clock heartbeat every 3 s.
+	top_name = node.get_fully_qualified_name()
+	if ros2top is not None and ros2top.register_node(top_name, {'description': 'Keeps only LiDAR points inside the camera field of view', 'node_type': 'filter'}):
+		node.create_timer(3.0, lambda: ros2top.heartbeat(top_name), clock=Clock(clock_type=ClockType.STEADY_TIME))
 
 	try:
 		rclpy.spin(node)
 	finally:
+		if ros2top is not None:
+			ros2top.unregister_node(top_name)
 		node.destroy_node()
 		rclpy.shutdown()
 

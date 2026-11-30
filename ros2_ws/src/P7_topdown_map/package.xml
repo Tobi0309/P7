@@ -10,6 +10,8 @@
   <buildtool_depend>ament_cmake</buildtool_depend>
 
   <depend>rclcpp</depend>
+
+  <depend>ros2top</depend>
   <depend>octomap</depend>
   <depend>octomap_msgs</depend>
   <depend>nav_msgs</depend>

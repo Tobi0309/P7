@@ -9,6 +9,12 @@ from rclpy.qos import qos_profile_sensor_data
 from ament_index_python.packages import get_package_share_directory
 from vision_msgs.msg import Detection2DArray, Detection2D, ObjectHypothesisWithPose 
 from std_srvs.srv import Trigger
+from rclpy.clock import Clock, ClockType
+
+try:  # optional: ros2top node monitor (pip package)
+    import ros2top
+except ImportError:
+    ros2top = None
 
 
 
@@ -23,7 +29,7 @@ class YOLO_Human_Detection(Node):
         self.declare_parameter('input_topic', '/UAV/rgbd_camera/color/image_raw/compressed')
         self.declare_parameter('output_topic', '/yolo/image_annotated')
         self.declare_parameter('detections_topic', '/yolo/bounding_boxes')
-        self.declare_parameter('conf', 0.25) #Confidence threshold
+        self.declare_parameter('conf', 0.45) #Confidence threshold
         self.declare_parameter('imgsz', 640) #Image size for inference
         self.declare_parameter('device', '0')   # '0' for GPU, 'cpu' for CPU #WE USE GPU
         self.declare_parameter('min_detections', 10) #Minimum number of consecutive detections to trigger an action
@@ -136,9 +142,15 @@ class YOLO_Human_Detection(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = YOLO_Human_Detection()
+    # ros2top: register for CPU/RAM/GPU monitoring; wall-clock heartbeat every 3 s.
+    top_name = node.get_fully_qualified_name()
+    if ros2top is not None and ros2top.register_node(top_name, {'description': 'YOLO human detection on the RGB camera; finishes exploration on detection', 'node_type': 'perception'}):
+        node.create_timer(3.0, lambda: ros2top.heartbeat(top_name), clock=Clock(clock_type=ClockType.STEADY_TIME))
     try:
         rclpy.spin(node)
     finally:
+        if ros2top is not None:
+            ros2top.unregister_node(top_name)
         node.destroy_node()
         rclpy.shutdown()
 

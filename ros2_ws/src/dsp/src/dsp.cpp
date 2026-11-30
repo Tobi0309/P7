@@ -4,6 +4,7 @@
 
 #include <nlohmann/json.hpp>
 #include <ros2top/ros2top.hpp>
+#include <chrono>
 
 #include <limits>
 #include <stdexcept>
@@ -24,6 +25,11 @@ Dsp::Dsp() : Node("dsp")
     // occupied voxel is treated as occupied. Changing it at runtime rebuilds the graph on the
     // next map message.
     this->declare_parameter("obstacle_padding", 0.5);
+    // Free margin [m] around the OctoMap's bounding box in the 3D search grid. The graph is only
+    // rebuilt (a full, slow rebuild holding the planning lock) when the map grows out of the grid;
+    // growth inside the margin is an incremental update. Margin cells are unknown space.
+    this->declare_parameter("grid_margin_xy_m", 5.0);
+    this->declare_parameter("grid_margin_z_m", 1.0);
     // Rate [Hz] of the path (re)planning timer. <= 0 disables it (plans only on new goals).
     this->declare_parameter("plan_rate", 0.2);
     // Rate [Hz] of publishing the look-ahead goal on /move_base_simple/goal. <= 0 disables it.
@@ -374,26 +380,37 @@ void Dsp::octomap_data_callback(const octomap_msgs::msg::Octomap::SharedPtr msg)
         return;
     }
 
-    const bool same_layout = grid_built
-        && nx == length_voxel && ny == width_voxel && nz == height_voxel
+    // The current grid can be kept while the whole map still lies inside it (same resolution
+    // and padding). The grid origin stays on the OctoMap's voxel lattice, so voxels line up.
+    const Eigen::Vector3d new_max = new_min + Eigen::Vector3d(nx, ny, nz) * res;
+    const Eigen::Vector3d grid_max = pmin + Eigen::Vector3d(length_voxel, width_voxel, height_voxel) * res_octomap;
+    const bool fits = grid_built
         && std::abs(res - res_octomap) < 1e-9
-        && (new_min - pmin).cwiseAbs().maxCoeff() < 0.5 * res
-        && std::abs(padding - padding_m_) < 1e-9;
+        && std::abs(padding - padding_m_) < 1e-9
+        && (new_min - pmin).minCoeff() > -0.5 * res
+        && (grid_max - new_max).minCoeff() > -0.5 * res;
 
-    if (same_layout)
+    if (fits)
     {
         updateGDSP(*tree);
     }
     else
     {
+        // Rebuild with a margin, so the next map growth fits without another rebuild.
+        const int margin_xy = std::max(0, static_cast<int>(std::ceil(this->get_parameter("grid_margin_xy_m").as_double() / res - 1e-9)));
+        const int margin_z = std::max(0, static_cast<int>(std::ceil(this->get_parameter("grid_margin_z_m").as_double() / res - 1e-9)));
+        const auto started = std::chrono::steady_clock::now();
         res_octomap = res;
-        pmin = new_min;
-        length_voxel = nx;
-        width_voxel = ny;
-        height_voxel = nz;
+        pmin = new_min - Eigen::Vector3d(margin_xy, margin_xy, margin_z) * res;
+        length_voxel = nx + 2 * margin_xy;
+        width_voxel = ny + 2 * margin_xy;
+        height_voxel = nz + 2 * margin_z;
         padding_m_ = padding;
         buildGDSP(*tree);
         grid_built = true;
+        RCLCPP_INFO(this->get_logger(), "Search graph rebuilt for a %d x %d x %d voxel map (+%d/%d voxel margin) in %.2f s.",
+                    nx, ny, nz, margin_xy, margin_z,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
     }
 }
 
@@ -771,7 +788,9 @@ void Dsp::request_cost(const std::shared_ptr<dsp_interfaces::srv::PathCost::Requ
     // A separate search over the shared grid, so cost queries never disturb the incremental
     // D* Lite state of gdsl_ (the path being flown). SetCost on gdsl_ writes through to grid_,
     // so this search sees the current map.
-    dsl::GridSearch<3> query_search(*grid_, *connectivity_, cost_, true);
+    // expand = false: only cells the search reaches are built. Expanding the whole grid up front
+    // cost ~0.65 s per query regardless of path length; the result is the same path and cost.
+    dsl::GridSearch<3> query_search(*grid_, *connectivity_, cost_, false);
     if (!query_search.SetStart(grid_start) || !query_search.SetGoal(grid_goal)) {
         return;
     }

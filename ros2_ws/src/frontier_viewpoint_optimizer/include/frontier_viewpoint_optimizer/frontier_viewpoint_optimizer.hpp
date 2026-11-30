@@ -106,7 +106,7 @@ private:
     };
 
     void mapCb(octomap_msgs::msg::Octomap::SharedPtr message);
-    // Floor height map (P7_topdown_map floor_height_map_node, built from /octomap_full). This
+    // Floor height map (P7_topdown_map floor_height_map_node, built from /octomap_full_filtered). This
     // node plans on the camera-filtered OctoMap; both use the same 0.5 m grid in the same frame,
     // and the floor is looked up by world (x, y), so the two maps need not match cell by cell.
     void floorHeightCb(sensor_msgs::msg::PointCloud2::SharedPtr message);

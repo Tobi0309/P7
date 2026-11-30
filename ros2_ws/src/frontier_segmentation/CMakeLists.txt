@@ -14,12 +14,13 @@ find_package(rosidl_default_generators REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(sensor_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Frontier.msg"
   "msg/FrontierArray.msg"
   DEPENDENCIES geometry_msgs std_msgs)
 add_executable(frontier_segmentation_node src/frontier_segmentation_node.cpp)
-ament_target_dependencies(frontier_segmentation_node rclcpp octomap octomap_msgs geometry_msgs std_msgs visualization_msgs tf2 tf2_ros)
+ament_target_dependencies(frontier_segmentation_node rclcpp octomap octomap_msgs geometry_msgs std_msgs visualization_msgs tf2 tf2_ros sensor_msgs)
 target_include_directories(frontier_segmentation_node PRIVATE ${OCTOMAP_INCLUDE_DIRS} ${EIGEN3_INCLUDE_DIRS})
 target_link_libraries(frontier_segmentation_node ${OCTOMAP_LIBRARIES})
 rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} "rosidl_typesupport_cpp")

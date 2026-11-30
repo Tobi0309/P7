@@ -20,6 +20,8 @@
   <exec_depend>sensor_msgs_py</exec_depend>
   <exec_depend>visualization_msgs</exec_depend>
   <exec_depend>P7_topdown_map</exec_depend>
+  <exec_depend>python3-psutil</exec_depend>
+  <!-- The Nodes tab also needs ros2top, a pip-only package (pip install ros2top); without it the tab shows a hint. -->
 
   <export>
     <build_type>ament_python</build_type>

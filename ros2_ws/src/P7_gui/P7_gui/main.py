@@ -23,7 +23,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.signals import SignalHandlerOptions
 from rclpy.utilities import remove_ros_args
 
-from . import heatmap, topdown
+from . import heatmap, nodes, topdown
 from .ros_node import GuiNode
 
 STATE_COLORS = {
@@ -325,6 +325,9 @@ class MainWindow(QMainWindow):
         coverage_layout.addWidget(NavigationToolbar2QT(self.coverage_canvas, self))
         coverage_layout.addWidget(self.coverage_canvas)
         tabs.addTab(coverage_page, 'Camera coverage')
+        # Per-node CPU / RAM / liveness via ros2top (refreshes itself on a 2 s Qt timer).
+        self.nodes_tab = nodes.NodesWidget(self.node, self.append_log, self.default_name)
+        tabs.addTab(self.nodes_tab, 'Nodes')
         self.tabs = tabs
         tabs.currentChanged.connect(lambda _: (self.refresh_plot(), self.refresh_map(), self.refresh_coverage()))
 
@@ -355,9 +358,40 @@ class MainWindow(QMainWindow):
         if answer == QMessageBox.Yes:
             self.node.call_finish()
 
+    # Executables of complete.launch.py that must not run twice (two FAST-LIOs / OctoMaps make DSP
+    # rebuild its graph on every map and publish conflicting odometry).
+    STACK_EXECUTABLES = ('fastlio_mapping', 'octomap_server_node', 'dsp', 'ego_planner_node',
+                         'frontier_segmentation_node', 'frontier_viewpoint_optimizer_node',
+                         'frontier_viewpoint_selection_node')
+    STOP_TIMEOUT_MS = 20000
+
+    def warn_leftover_stack(self):
+        try:
+            import psutil
+        except ImportError:
+            return
+        found = []
+        for process in psutil.process_iter(['pid', 'name', 'cmdline']):
+            command = ' '.join(process.info['cmdline'] or [])
+            for executable in self.STACK_EXECUTABLES:
+                if f'/{executable} ' in command + ' ':
+                    found.append(f'{executable} (pid {process.info["pid"]})')
+        if found:
+            self.append_log('WARNING: stack processes are already running (left over from an earlier '
+                            'run?): ' + ', '.join(found) + '. Stop them first, e.g. kill <pid>.')
+
+    def kill_stack_group(self, pgid):
+        """SIGKILL everything left in the stack's process group (children of a dead launch too)."""
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+            self.append_log(f'Stack processes still running after {self.STOP_TIMEOUT_MS // 1000} s; killed.')
+        except ProcessLookupError:
+            pass  # all gone
+
     def launch_stack(self):
         if self.process is not None:
             return
+        self.warn_leftover_stack()
         self.process = QProcess(self)
         self.process.setProcessChannelMode(QProcess.MergedChannels)
         self.process.readyReadStandardOutput.connect(self.read_process_output)
@@ -365,18 +399,22 @@ class MainWindow(QMainWindow):
         arguments = ['launch', self.node.launch_package, self.node.launch_file,
                      f'use_sim_time:={"true" if self.sim_time_box.isChecked() else "false"}']
         self.append_log('$ ros2 ' + ' '.join(arguments))
-        self.process.start('ros2', arguments)
+        # setsid: the launch gets its own process group (pgid = its pid), so stopping can kill
+        # every node it started, even ones that outlive the launch process itself.
+        self.process.start('setsid', ['ros2'] + arguments)
         if not self.process.waitForStarted(3000):
             self.append_log('Failed to start ros2 launch: ' + self.process.errorString())
             self.process = None
+            return
+        self.stack_pgid = int(self.process.processId())
 
     def stop_stack(self):
         if self.process is None:
             return
         self.append_log('Stopping stack (SIGINT)...')
         os.kill(int(self.process.processId()), signal.SIGINT)
-        process = self.process
-        QTimer.singleShot(15000, lambda: process.state() != QProcess.NotRunning and process.kill())
+        pgid = self.stack_pgid
+        QTimer.singleShot(self.STOP_TIMEOUT_MS, lambda: self.kill_stack_group(pgid))
 
     def read_process_output(self):
         if self.process is None:
@@ -526,6 +564,7 @@ class MainWindow(QMainWindow):
             self.export_map_png(stem.replace('p7_flight_', 'p7_explored_') + '.png')
         if self.coverage_snapshot()[0] is not None:
             self.export_coverage_png(stem.replace('p7_flight_', 'p7_coverage_') + '.png')
+        self.nodes_tab.auto_export(stem)  # node resource graphs PNG + history CSV
 
     # ------------------------------------------------------------------ refresh
     def draw_into(self, figure, ax, cax, title=None):
@@ -710,9 +749,9 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             os.kill(int(self.process.processId()), signal.SIGINT)
-            self.process.waitForFinished(15000)
-            if self.process is not None and self.process.state() != QProcess.NotRunning:
-                self.process.kill()
+            self.process.waitForFinished(self.STOP_TIMEOUT_MS)
+            self.kill_stack_group(self.stack_pgid)
+        self.nodes_tab.shutdown()  # unregister from ros2top
         event.accept()
 
 

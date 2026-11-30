@@ -13,6 +13,12 @@ from px4_msgs.msg import (
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from quadrotor_msgs.msg import PositionCommand
+from rclpy.clock import Clock, ClockType
+
+try:  # optional: ros2top node monitor (pip package)
+    import ros2top
+except ImportError:
+    ros2top = None
 
 
 class PosCmdToPx4(Node):
@@ -252,9 +258,15 @@ class PosCmdToPx4(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = PosCmdToPx4()
+    # ros2top: register for CPU/RAM/GPU monitoring; wall-clock heartbeat every 3 s.
+    top_name = node.get_fully_qualified_name()
+    if ros2top is not None and ros2top.register_node(top_name, {'description': 'EGO-Planner position commands to PX4 offboard setpoints', 'node_type': 'control'}):
+        node.create_timer(3.0, lambda: ros2top.heartbeat(top_name), clock=Clock(clock_type=ClockType.STEADY_TIME))
     try:
         rclpy.spin(node)
     finally:
+        if ros2top is not None:
+            ros2top.unregister_node(top_name)
         node.destroy_node()
         rclpy.shutdown()
 

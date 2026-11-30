@@ -7,6 +7,7 @@ endif()
 
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(ros2top REQUIRED)  # ros2top node monitor (header-only)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(dsp_interfaces REQUIRED)
@@ -26,6 +27,9 @@ ament_target_dependencies(goal_converter_dsp
   geometry_msgs
   dsp_interfaces
 )
+
+# ros2top registration (CPU/RAM/GPU monitoring)
+target_link_libraries(goal_converter_dsp ros2top::ros2top)
 
 install(TARGETS
   goal_converter_ego

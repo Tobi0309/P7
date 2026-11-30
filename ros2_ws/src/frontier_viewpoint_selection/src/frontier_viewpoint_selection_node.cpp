@@ -55,8 +55,8 @@ FrontierViewpointSelection::FrontierViewpointSelection() : rclcpp::Node("frontie
     gaussian_mean_mode_ = declare_parameter<std::string>("gaussian_mean_mode", "viewpoint_mean");
     gaussian_fixed_mean_ = Vector(declare_parameter<double>("gaussian_fixed_mean_x", 0.0), declare_parameter<double>("gaussian_fixed_mean_y", 0.0), declare_parameter<double>("gaussian_fixed_mean_z", 0.0));
     route_visit_discount_ = declare_parameter<double>("route_visit_discount", 0.95);
-    route_initial_wait_ = declare_parameter<double>("route_initial_pairwise_wait_seconds", 3.0);
-    route_required_pairwise_edges_ = declare_parameter<int>("route_initial_required_pairwise_edges", 1);
+    // Upper bound on waiting for the pairwise DSP costs of the shortlist before committing anyway.
+    route_initial_wait_ = declare_parameter<double>("route_initial_pairwise_wait_seconds", 10.0);
     route_nearby_reserve_ = declare_parameter<int>("route_nearby_candidate_reserve", 2);
     route_corridor_reserve_ = declare_parameter<int>("route_corridor_candidate_reserve", 2);
     route_corridor_width_ = declare_parameter<double>("route_corridor_width_m", 3.0);
@@ -113,7 +113,7 @@ FrontierViewpointSelection::FrontierViewpointSelection() : rclcpp::Node("frontie
     if (gaussian_mean_mode_ != "viewpoint_mean" && gaussian_mean_mode_ != "robot" && gaussian_mean_mode_ != "fixed") {
         throw std::invalid_argument("gaussian_mean_mode must be viewpoint_mean, robot, or fixed.");
     }
-    if (route_visit_discount_ <= 0.0 || route_visit_discount_ > 1.0 || route_initial_wait_ < 0.0 || route_required_pairwise_edges_ < 0 || route_nearby_reserve_ < 0 || route_corridor_reserve_ < 0 || route_corridor_width_ < 0.0) {
+    if (route_visit_discount_ <= 0.0 || route_visit_discount_ > 1.0 || route_initial_wait_ < 0.0 || route_nearby_reserve_ < 0 || route_corridor_reserve_ < 0 || route_corridor_width_ < 0.0) {
         throw std::invalid_argument("Invalid route-search parameters.");
     }
 
@@ -454,6 +454,9 @@ void FrontierViewpointSelection::costResponse(uint64_t token, PairKey key, rclcp
         failed_until_[key] = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(failure_retry_));
     }
     cost_inflight_ = false;
+    if (state_ == State::SELECT_GOAL) {
+        requestNextCost();  // next edge right away instead of on the next 200 ms tick
+    }
 }
 
 void FrontierViewpointSelection::requestNextCost() {
@@ -766,21 +769,28 @@ std::vector<uint32_t> FrontierViewpointSelection::planOrder(bool include_committ
     return order;
 }
 
-int FrontierViewpointSelection::verifiedPairwiseEdges(const std::vector<uint32_t> &ids) const {
+// Directed pairwise edges among the first pairwise_cost_candidates shortlist entries: how many
+// are resolved (DSP cost known, or DSP failed and the edge is in its retry back-off) out of all.
+std::pair<int, int> FrontierViewpointSelection::pairwiseEdgeProgress(const std::vector<uint32_t> &ids) const {
     const std::size_t count = std::min(ids.size(), static_cast<std::size_t>(lookahead_size_));
-    int verified = 0;
+    const auto current = Clock::now();
+    int resolved = 0;
+    int total = 0;
     for (std::size_t i = 0; i < count; ++i) {
         for (std::size_t j = 0; j < count; ++j) {
             if (i == j) {
                 continue;
             }
-            const auto cost = getCost(point(views_.at(ids[i]).data.viewpoint.pose.position), point(views_.at(ids[j]).data.viewpoint.pose.position));
-            if (cost && cost->valid) {
-                ++verified;
+            const Vector from = point(views_.at(ids[i]).data.viewpoint.pose.position);
+            const Vector to = point(views_.at(ids[j]).data.viewpoint.pose.position);
+            const auto failed = failed_until_.find(makeKey(from, to));
+            ++total;
+            if (getCost(from, to) || (failed != failed_until_.end() && current < failed->second)) {
+                ++resolved;
             }
         }
     }
-    return verified;
+    return {resolved, total};
 }
 
 void FrontierViewpointSelection::updateCostAnchor() {
@@ -888,7 +898,6 @@ void FrontierViewpointSelection::startGoal(uint32_t id) {
     arrived_since_ = Clock::time_point{};
     select_ready_since_ = Clock::time_point{};
     state_ = State::NAVIGATING;
-    order_ = planOrder();
     sendCommand(goal_pose_);
     RCLCPP_INFO(get_logger(), "Committed frontier %u at (%.2f, %.2f, %.2f).", id, goal_pose_.pose.position.x, goal_pose_.pose.position.y, goal_pose_.pose.position.z);
     logSelectedOrder();
@@ -973,11 +982,20 @@ void FrontierViewpointSelection::processStateMachine() {
         if (select_ready_since_ == Clock::time_point{}) {
             select_ready_since_ = current;
         }
-        if (candidates.size() > 1 && lookahead_size_ > 1 && verifiedPairwiseEdges(candidates) < route_required_pairwise_edges_ && std::chrono::duration<double>(current - select_ready_since_).count() < route_initial_wait_) {
+        // Commit only once every pairwise edge of the shortlist is resolved, so the route search
+        // compares complete routes (committing on the first edge favoured whichever pair DSP
+        // answered first). route_initial_pairwise_wait_seconds bounds the wait.
+        const auto [resolved_pairs, total_pairs] = pairwiseEdgeProgress(candidates);
+        const double waited = std::chrono::duration<double>(current - select_ready_since_).count();
+        if (candidates.size() > 1 && lookahead_size_ > 1 && resolved_pairs < total_pairs && waited < route_initial_wait_) {
             return;
         }
         const auto order = planOrder(false);
         if (!order.empty()) {
+            if (resolved_pairs < total_pairs) {
+                RCLCPP_WARN(get_logger(), "Committing with %d/%d pairwise DSP costs after %.1f s (route_initial_pairwise_wait_seconds).", resolved_pairs, total_pairs, waited);
+            }
+            order_ = order;  // the route the commit is based on (logged in startGoal)
             startGoal(order.front());
         }
         return;

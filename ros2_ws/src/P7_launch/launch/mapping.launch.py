@@ -10,11 +10,21 @@ from launch_ros.actions import Node, SetParameter
 from ament_index_python.packages import get_package_share_directory
 import os
 
+from P7_launch.ros2top_launch import register_process
+
 def generate_launch_description():
     publish_robot_description = DeclareLaunchArgument(
         'publish_robot_description',
         default_value='true',
         description='Launch the robot description and static transforms.',
+    )
+
+    # The unfiltered LiDAR OctoMap (/octomap_full, /octomap_binary, ...). Off: DSP, the floor
+    # height map and frontier all use the camera-FOV filtered map (*_filtered topics).
+    global_octomap_argument = DeclareLaunchArgument(
+        'global_octomap',
+        default_value='false',
+        description='Also run the unfiltered LiDAR OctoMap server (/octomap_full etc.).',
     )
 
     # Every node below (also in included launch files) follows /clock when
@@ -82,7 +92,7 @@ def generate_launch_description():
                 # ('/occupied_cells_vis_array', 'occupied_cells_vis_array'),
                 # ('/free_cells_vis_array', 'free_cells_vis_array'),
             ],
-
+            condition=IfCondition(LaunchConfiguration('global_octomap')),
         )
 
     # Keeps only LiDAR points inside the camera image; feeds octomap_node_fov_filtered.
@@ -138,6 +148,7 @@ def generate_launch_description():
 
     return LaunchDescription([
         publish_robot_description,
+        global_octomap_argument,
         use_sim_time_argument,
         set_use_sim_time,
         fastlio,
@@ -147,4 +158,8 @@ def generate_launch_description():
         octomap_node_fov_filtered,
         imu_propagation,
         odometry_transformer,
+        # ros2top: octomap_server is prebuilt, so it is registered by PID from here.
+        *register_process(octomap_node, '/octomap_server', 'OctoMap of the full LiDAR cloud'),
+        *register_process(octomap_node_fov_filtered, '/octomap_server',
+                          'OctoMap of the camera-FOV filtered cloud (*_filtered topics)'),
     ])
