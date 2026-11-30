@@ -100,9 +100,9 @@ frontier_viewpoint_selection:
   # Route search: pairwise DSP costs are requested between the best N viewpoints (N*(N-1)
   # edges, 56 for 8) before a goal is committed. The drone hovers while they come in
   # (~5-15 s for 8). Lower: faster decisions, shorter look-ahead. <= 1: plain one-step choice.
-  pairwise_cost_candidates: 8
+  pairwise_cost_candidates: 4
   # Upper bound on that wait; after it the goal is committed with the costs known so far.
-  route_initial_pairwise_wait_seconds: 10.0
+  route_initial_pairwise_wait_seconds: 20.0
   # Arrival: position AND yaw must be held this close. If the controller cannot reach the yaw,
   # the drone never "arrives" and waits navigation_no_progress_timeout_seconds instead.
   arrival_position_tolerance: 0.5

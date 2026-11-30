@@ -41,6 +41,19 @@
 namespace dsp
 {
 
+// DSL's edge cost is (1 + (cost_a + cost_b) / 2) * |b - a| and every cell costs at least
+// DSP_FREE = 1, so each step costs at least 2 * its length. DSL's default heuristic
+// (1 * Euclidean distance) is only half of that, which makes the search expand far more cells
+// than needed. 2 * Euclidean distance is still admissible and consistent, so paths stay optimal.
+class DspGridCost : public dsl::GridCost<3>
+{
+public:
+    double Heur(const dsl::Cell<3> &a, const dsl::Cell<3> &b) const override
+    {
+        return 2.0 * (a.c - b.c).norm();
+    }
+};
+
 class Dsp : public rclcpp::Node
 {
 public:
@@ -84,7 +97,13 @@ private:
 
     // Height map:
     void buildHeightMap();
+    // Full rebuild of height_cost_map / height_blocked_ (graph rebuilds, parameter changes).
     void buildHeightCostMap();
+    void computeColumnHeightCost(int x, int y);
+    void syncColumnCosts(int x, int y);
+    // Map / floor update: floor, then height and graph costs of changed columns only.
+    void refreshHeightCosts();
+    void markColumnDirty(int x, int y);
     // Floor height map (P7_topdown_map floor_height_map_node) and hard height limits.
     void floorHeightCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
     bool externalFloorAt(double x, double y, double &z_top) const;
@@ -133,7 +152,7 @@ private:
 
     // dsp variables
     std::shared_ptr<dsl::Grid3d> grid_;
-    dsl::GridCost<3> cost_;
+    DspGridCost cost_;
     std::shared_ptr<dsl::Grid3dConnectivity> connectivity_;
     std::shared_ptr<dsl::GridSearch<3>> gdsl_;
     dsl::GridPath<3> path_, splinecells_;
@@ -157,6 +176,12 @@ private:
     std::vector<double> floor_top_z_;
     // 1 = voxel centre outside [floor + min_height_above_ground, floor + max_height_above_ground].
     std::vector<uint8_t> height_blocked_;
+    // 1 = some voxel (or its padding) in this (x, y) column changed since the last cost refresh.
+    std::vector<uint8_t> dirty_column_;
+    // Parameters height_cost_map was last built with (a change forces a full rebuild).
+    int height_cost_opt_height_ = -1;
+    int height_cost_opt_cost_ = -1;
+    int height_cost_unknown_ = -1;
     // Exempt cells: column exempt_column_ (x + y * length_voxel), z in [exempt_z_lo_, exempt_z_hi_].
     int exempt_column_ = -1;
     int exempt_z_lo_ = 0;

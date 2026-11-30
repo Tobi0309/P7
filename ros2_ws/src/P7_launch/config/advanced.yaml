@@ -314,7 +314,7 @@ dsp:
   # more readily; higher: strongly prefers seen space.
   DSP_UNKNOWN: 10000
   # Cost per voxel of distance from the preferred height (average_height in basic.yaml).
-  optimal_voxel_height_cost: 10
+  optimal_voxel_height_cost: 2
   # Median window [cells, odd] for DSP's own floor estimate.
   height_kernel_size: 3
   # Floor where no floor estimate exists (take-off level).
@@ -323,9 +323,9 @@ dsp:
   # path planning and path-cost queries) only happens when the map grows out of the grid; growth
   # inside the margin is a cheap incremental update. Larger: fewer rebuilds, slower rebuilds.
   grid_margin_xy_m: 5.0
-  grid_margin_z_m: 1.0
+  grid_margin_z_m: 3.0
   # Sampling step of the smoothed path.
-  spline_step: 0.01
+  spline_step: 0.1
   # 2D mode only (use_3d: false): occupancy grid thresholds.
   lower_thresh: 59
   upper_thresh: 60

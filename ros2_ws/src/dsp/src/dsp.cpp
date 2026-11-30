@@ -185,6 +185,15 @@ void Dsp::resetOccupancy()
     const size_t size = static_cast<size_t>(length_voxel) * width_voxel * height_voxel;
     occupancy_map.assign(size, dsp_unknown_);
     padding_count_.assign(size, 0);
+    dirty_column_.assign(static_cast<size_t>(length_voxel) * width_voxel, 0);
+}
+
+void Dsp::markColumnDirty(int x, int y)
+{
+    const size_t column = static_cast<size_t>(x) + static_cast<size_t>(y) * length_voxel;
+    if (column < dirty_column_.size()) {
+        dirty_column_[column] = 1;
+    }
 }
 
 void Dsp::buildPaddingOffsets()
@@ -226,6 +235,7 @@ void Dsp::addPadding(int x, int y, int z, int delta)
         const int nz = z + o.z();
         if (inBounds(nx, ny, nz)) {
             padding_count_[voxelIndex(nx, ny, nz)] += delta;
+            markColumnDirty(nx, ny);
         }
     }
 }
@@ -238,6 +248,7 @@ void Dsp::setVoxelState(int x, int y, int z, double state)
         return;
     }
     occupancy_map[idx] = state;
+    markColumnDirty(x, y);
 
     const bool was_occupied = (old_state == DSP_OCCUPIED);
     const bool is_occupied = (state == DSP_OCCUPIED);
@@ -457,6 +468,8 @@ void Dsp::buildGDSP(const octomap::OcTree &tree)
     for (size_t i = 0; i < occupancy_map.size(); i++) {
         graph_cost_[i] = effectiveCost(i);
     }
+    // The whole graph is built from the current costs, so no column is pending.
+    std::fill(dirty_column_.begin(), dirty_column_.end(), 0);
     buildGraph();
 }
 
@@ -536,44 +549,105 @@ void Dsp::buildHeightMap() {
     }
 }
 
+// Full (re)build of the height costs and hard height limits for every column.
 void Dsp::buildHeightCostMap() {
-    int OPTIMAL_VOXEL_HEIGHT = this->get_parameter("optimal_voxel_height").as_int();
-    int OPTIMAL_VOXEL_HEIGHT_COST = this->get_parameter("optimal_voxel_height_cost").as_int();
+    height_cost_opt_height_ = this->get_parameter("optimal_voxel_height").as_int();
+    height_cost_opt_cost_ = this->get_parameter("optimal_voxel_height_cost").as_int();
+    height_cost_unknown_ = dsp_unknown_;
 
-    height_cost_map.assign(length_voxel * width_voxel * height_voxel, 0.0);
-
-    for (int x = 0; x < length_voxel; x++) {
-        for (int y = 0; y < width_voxel; y++) {
-            for (int z = 0; z < height_voxel; z++) {
-                int idx = voxelIndex(x, y, z);
-                int floor_height = floor_height_map[x + y * length_voxel];
-                if (floor_height >= 0) {
-                    int cost = std::abs(z - (floor_height+OPTIMAL_VOXEL_HEIGHT)) * OPTIMAL_VOXEL_HEIGHT_COST;
-                    height_cost_map[idx] = cost;
-                } else {
-                    height_cost_map[idx] = dsp_unknown_;
-                }
-            }
-        }
-    }
-
+    height_cost_map.assign(occupancy_map.size(), 0.0);
     // Hard limits: voxel centres outside [floor + min, floor + max] are blocked.
-    if (!heightLimitsEnabled() || height_voxel <= 1 || floor_top_z_.size() != static_cast<size_t>(length_voxel * width_voxel)) {
+    if (heightLimitsEnabled() && height_voxel > 1 && floor_top_z_.size() == static_cast<size_t>(length_voxel * width_voxel)) {
+        height_blocked_.assign(occupancy_map.size(), 0);
+    } else {
         height_blocked_.clear();
-        return;
     }
-    height_blocked_.assign(occupancy_map.size(), 0);
     for (int y = 0; y < width_voxel; y++) {
         for (int x = 0; x < length_voxel; x++) {
-            const double floor = floor_top_z_[x + y * length_voxel];
-            for (int z = 0; z < height_voxel; z++) {
-                const double height = pmin(2) + (z + 0.5) * res_octomap - floor;
-                if (height < min_height_above_ground_ || height > max_height_above_ground_) {
-                    height_blocked_[voxelIndex(x, y, z)] = 1;
-                }
+            computeColumnHeightCost(x, y);
+        }
+    }
+}
+
+// Soft height cost and hard height limit of every voxel in one (x, y) column. Uses the
+// parameters stored by the last buildHeightCostMap.
+void Dsp::computeColumnHeightCost(int x, int y)
+{
+    const int column = x + y * length_voxel;
+    const int floor_height = floor_height_map[column];
+    const bool limits = height_blocked_.size() == occupancy_map.size();
+    const double floor_top = limits ? floor_top_z_[column] : 0.0;
+    for (int z = 0; z < height_voxel; z++) {
+        const int idx = voxelIndex(x, y, z);
+        if (floor_height >= 0) {
+            height_cost_map[idx] = std::abs(z - (floor_height + height_cost_opt_height_)) * height_cost_opt_cost_;
+        } else {
+            height_cost_map[idx] = height_cost_unknown_;
+        }
+        if (limits) {
+            const double height = pmin(2) + (z + 0.5) * res_octomap - floor_top;
+            height_blocked_[idx] = (height < min_height_above_ground_ || height > max_height_above_ground_) ? 1 : 0;
+        }
+    }
+}
+
+// Pushes the effective cost of every voxel in one column to the search graph (changed ones only).
+void Dsp::syncColumnCosts(int x, int y)
+{
+    if (!gdsl_) {
+        return;
+    }
+    for (int z = 0; z < height_voxel; z++) {
+        const int idx = voxelIndex(x, y, z);
+        const double cost = effectiveCost(idx);
+        if (cost != graph_cost_[idx]) {
+            // Use the voxel centre so DSL's floor() lands in the right cell.
+            gdsl_->SetCost(Eigen::Vector3d(x + 0.5, y + 0.5, z + 0.5), cost);
+            graph_cost_[idx] = cost;
+        }
+    }
+}
+
+// After a map or floor update: recomputes the floor, then the height costs and graph costs of
+// only those columns whose floor moved or whose voxels / padding changed (dirty_column_).
+// Height costs are therefore only ever computed on map updates, column by column.
+void Dsp::refreshHeightCosts()
+{
+    const std::vector<int> old_floor = floor_height_map;
+    const std::vector<double> old_top = floor_top_z_;
+    buildHeightMap();
+
+    const size_t columns = static_cast<size_t>(length_voxel) * width_voxel;
+    const bool limits_wanted = heightLimitsEnabled() && height_voxel > 1;
+    const bool full =
+        height_cost_map.size() != occupancy_map.size()
+        || old_floor.size() != columns || old_top.size() != columns
+        || dirty_column_.size() != columns
+        || (limits_wanted != (height_blocked_.size() == occupancy_map.size()))
+        || height_cost_opt_height_ != this->get_parameter("optimal_voxel_height").as_int()
+        || height_cost_opt_cost_ != this->get_parameter("optimal_voxel_height_cost").as_int()
+        || height_cost_unknown_ != dsp_unknown_;
+    if (full) {
+        buildHeightCostMap();
+        syncGraphCosts();
+        dirty_column_.assign(columns, 0);
+        return;
+    }
+
+    for (int y = 0; y < width_voxel; y++) {
+        for (int x = 0; x < length_voxel; x++) {
+            const size_t column = static_cast<size_t>(x) + static_cast<size_t>(y) * length_voxel;
+            const bool floor_changed = old_floor[column] != floor_height_map[column]
+                || old_top[column] != floor_top_z_[column];
+            if (floor_changed) {
+                computeColumnHeightCost(x, y);
+            }
+            if (floor_changed || dirty_column_[column]) {
+                syncColumnCosts(x, y);
             }
         }
     }
+    std::fill(dirty_column_.begin(), dirty_column_.end(), 0);
 }
 
 bool Dsp::outsideHeightBand(const Eigen::Vector3d &g) const
@@ -634,18 +708,8 @@ void Dsp::updateHeightExemption()
     exempt_z_hi_ = z_hi;
     // Push the cost changes of the old and the new exempt column to the graph.
     for (const int c : {old_column, column}) {
-        if (c < 0) {
-            continue;
-        }
-        const int cx = c % length_voxel;
-        const int cy = c / length_voxel;
-        for (int cz = 0; cz < height_voxel; cz++) {
-            const int idx = voxelIndex(cx, cy, cz);
-            const double cost = effectiveCost(idx);
-            if (cost != graph_cost_[idx]) {
-                gdsl_->SetCost(Eigen::Vector3d(cx + 0.5, cy + 0.5, cz + 0.5), cost);
-                graph_cost_[idx] = cost;
-            }
+        if (c >= 0 && c < length_voxel * width_voxel) {
+            syncColumnCosts(c % length_voxel, c / length_voxel);
         }
     }
 }
@@ -702,11 +766,9 @@ void Dsp::floorHeightCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg
     floor.valid = true;
     external_floor_ = std::move(floor);
 
-    // Re-apply the floor (soft height cost and hard limits) to the current graph.
+    // Re-apply the floor (soft height cost and hard limits) to the columns whose floor moved.
     if (grid_built && gdsl_ && height_voxel > 1) {
-        buildHeightMap();
-        buildHeightCostMap();
-        syncGraphCosts();
+        refreshHeightCosts();
     }
 }
 
@@ -731,10 +793,8 @@ void Dsp::updateGDSP(const octomap::OcTree &tree)
         setVoxelState(x, y, z, occupied ? DSP_OCCUPIED : DSP_FREE);
     });
 
-    // Recompute height penalties and push all changed costs to the current planner graph.
-    buildHeightMap();
-    buildHeightCostMap();
-    syncGraphCosts();
+    // Recompute the floor, then height penalties and graph costs of the affected columns only.
+    refreshHeightCosts();
 }
 
 void Dsp::handleSetStartOdom(const nav_msgs::msg::Odometry::SharedPtr msg)
@@ -779,9 +839,20 @@ void Dsp::request_cost(const std::shared_ptr<dsp_interfaces::srv::PathCost::Requ
         grid_start == grid_goal) {
         return;
     }
-    // Ends outside the height band are unreachable (the search would still enter the cells).
-    // The drone's own column is exempt (updateHeightExemption), so queries from it still work.
-    if (outsideHeightBand(grid_start) || outsideHeightBand(grid_goal)) {
+    // Blocked ends (occupied, padded or outside the height band) are answered at once with no
+    // path. DSL keeps blocked cells in the graph at cost DSP_OCCUPIED, so a search to or from
+    // one would expand the whole grid before paying that cost. The drone's own voxel is never
+    // rejected as a start: a drone inside some padding must still be able to plan out of it.
+    // (Its column is also exempt from the height band, see updateHeightExemption.)
+    auto blocked = [this](const Eigen::Vector3d &g) {
+        const int idx = voxelIndex(static_cast<int>(g(0)), static_cast<int>(g(1)), static_cast<int>(g(2)));
+        return graph_cost_[idx] >= DSP_OCCUPIED;
+    };
+    const Eigen::Vector3d drone = posRes(start_pos);
+    const bool start_is_drone = std::floor(drone(0)) == std::floor(grid_start(0))
+        && std::floor(drone(1)) == std::floor(grid_start(1))
+        && std::floor(drone(2)) == std::floor(grid_start(2));
+    if (blocked(grid_goal) || (!start_is_drone && blocked(grid_start))) {
         return;
     }
 
