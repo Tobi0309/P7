@@ -81,6 +81,10 @@ private:
     void buildPaddingOffsets();
     double effectiveCost(int idx) const;
     void syncGraphCosts();
+    // Writes one voxel's cost into graph_cost_ and the shared DSL grid cell.
+    void setGridCost(int idx, double cost);
+    // Fresh, lazily expanded search over grid_ (no persistent search graph is kept).
+    std::unique_ptr<dsl::GridSearch<3>> makeSearch() const;
 
     // set starting point of planing
     void handleSetStart(const geometry_msgs::msg::Point::SharedPtr msg);
@@ -91,7 +95,7 @@ private:
     void request_cost(const std::shared_ptr<dsp_interfaces::srv::PathCost::Request> req, std::shared_ptr<dsp_interfaces::srv::PathCost::Response> res);
     float path_distance(const nav_msgs::msg::Path path);
     float point_distance(geometry_msgs::msg::Point p0, geometry_msgs::msg::Point p1);
-    bool setSG(Eigen::Vector3d grid_start, Eigen::Vector3d grid_goal);
+    bool setSG(dsl::GridSearch<3> &search, Eigen::Vector3d grid_start, Eigen::Vector3d grid_goal);
     // Logs the failure and notifies /dsp/planning_failure (served by frontier_viewpoint_selection).
     void reportPlanningFailure(const std::string &message);
 
@@ -154,7 +158,6 @@ private:
     std::shared_ptr<dsl::Grid3d> grid_;
     DspGridCost cost_;
     std::shared_ptr<dsl::Grid3dConnectivity> connectivity_;
-    std::shared_ptr<dsl::GridSearch<3>> gdsl_;
     dsl::GridPath<3> path_, splinecells_;
     std::vector<Eigen::Vector3d> splinepath_;
 

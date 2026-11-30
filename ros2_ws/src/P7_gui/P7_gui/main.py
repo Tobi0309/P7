@@ -471,7 +471,7 @@ class MainWindow(QMainWindow):
 
     def coverage_snapshot(self):
         with self.node.lock:
-            coverage = None if self.node.coverage is None else self.node.coverage.copy()
+            coverage = self.node.coverage  # replaced (not mutated) by the callback: no copy needed
             frame, received = self.node.coverage_frame, self.node.coverage_received
         return coverage, frame, received
 

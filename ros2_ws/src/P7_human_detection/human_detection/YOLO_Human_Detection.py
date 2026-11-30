@@ -1,6 +1,8 @@
 import os
 import rclpy
 from rclpy.node import Node
+from rclpy.parameter import Parameter
+from rclpy.exceptions import ParameterUninitializedException
 from ultralytics import YOLO
 from cv_bridge import CvBridge
 from sensor_msgs.msg import CompressedImage, Image
@@ -49,6 +51,9 @@ class YOLO_Human_Detection(Node):
         self.model = YOLO(model_path)
         self.get_logger().info(f'Loaded {model_path}, classes: {self.model.names}')
 
+        # Class ids YOLO may report (None = all classes), from the allowed_classes dictionary.
+        self.classes = self._allowed_class_ids()
+
         # Create subscriber for realsense data. 
         self.sub = self.create_subscription(
             CompressedImage,
@@ -67,12 +72,47 @@ class YOLO_Human_Detection(Node):
 
 
 
+    def _allowed_class_ids(self):
+        """Reads the allowed_classes dictionary ({key: true/false}) into YOLO class ids.
+
+        A ROS 2 parameter cannot hold a dictionary: the YAML map
+            allowed_classes: {standing: true, sitting: false}
+        arrives as the parameters allowed_classes.standing, allowed_classes.sitting, ...
+        Keys are a posture (the class-name part before '_': standing, sitting, lying, unknown)
+        or an exact class name (e.g. standing_20), which overrides its posture's value.
+        No allowed_classes given: every class is detected.
+        """
+        names = {int(i): str(n) for i, n in self.model.names.items()}
+        keys = set(names.values()) | {n.rsplit('_', 1)[0] for n in names.values()}
+        values = {}
+        for key in sorted(keys):
+            param = f'allowed_classes.{key}'
+            self.declare_parameter(param, Parameter.Type.BOOL)
+            try:
+                values[key] = bool(self.get_parameter(param).value)
+            except ParameterUninitializedException:
+                pass  # key not in the dictionary
+        if not values:
+            self.get_logger().info('No allowed_classes given: detecting all classes.')
+            return None
+
+        allowed = []
+        for i, name in names.items():
+            posture = name.rsplit('_', 1)[0]
+            if values.get(name, values.get(posture, False)):
+                allowed.append(i)
+        if allowed:
+            self.get_logger().info(f'Allowed classes: {[names[i] for i in allowed]}')
+        else:
+            self.get_logger().warn('allowed_classes allows no class of this model: nothing will be detected.')
+        return allowed
+
     def _working_callback(self, msg: CompressedImage):
         frame = self.bridge.compressed_imgmsg_to_cv2(msg, desired_encoding='bgr8')
         frame = np.rot90(frame, 2).copy()
         result = self.model.predict(
             frame, conf=self.conf, imgsz=self.imgsz,
-            device=self.device, verbose=False)[0]   
+            device=self.device, classes=self.classes, verbose=False)[0]
         annotated_frame = result.plot()
 
         #Create a new image message

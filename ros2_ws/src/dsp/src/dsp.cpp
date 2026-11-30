@@ -276,25 +276,39 @@ double Dsp::effectiveCost(int idx) const
     return std::min(cost, static_cast<double>(dsp_unknown_ - 1));
 }
 
-// Push every voxel whose effective cost changed into the search graph.
+// Writes a voxel's cost into the shared search grid. Every search is built fresh from the grid
+// (see makeSearch), so there is no persistent search graph to update.
+void Dsp::setGridCost(int idx, double cost)
+{
+    graph_cost_[idx] = cost;
+    // DSL's grid uses the same x-fastest index as voxelIndex. All cells exist, because the grid
+    // is built with maxCost above DSP_OCCUPIED.
+    if (dsl::Cell<3> *cell = grid_->cells[idx]) {
+        cell->cost = cost;
+    }
+}
+
+// Push every voxel whose effective cost changed into the search grid.
 void Dsp::syncGraphCosts()
 {
-    if (!gdsl_) {
+    if (!grid_) {
         return;
     }
-    for (int z = 0; z < height_voxel; z++) {
-        for (int y = 0; y < width_voxel; y++) {
-            for (int x = 0; x < length_voxel; x++) {
-                const int idx = voxelIndex(x, y, z);
-                const double cost = effectiveCost(idx);
-                if (cost != graph_cost_[idx]) {
-                    // Use the voxel centre so DSL's floor() lands in the right cell.
-                    gdsl_->SetCost(Eigen::Vector3d(x + 0.5, y + 0.5, z + 0.5), cost);
-                    graph_cost_[idx] = cost;
-                }
-            }
+    for (size_t i = 0; i < graph_cost_.size(); i++) {
+        const int idx = static_cast<int>(i);
+        const double cost = effectiveCost(idx);
+        if (cost != graph_cost_[idx]) {
+            setGridCost(idx, cost);
         }
     }
+}
+
+// A fresh search over the shared grid. expand = false: only the cells a search reaches get
+// vertices and edges, and they are freed when the search object goes out of scope. (A fully
+// expanded graph costs ~13 KB of RAM per voxel, i.e. GBs for a forest map.)
+std::unique_ptr<dsl::GridSearch<3>> Dsp::makeSearch() const
+{
+    return std::make_unique<dsl::GridSearch<3>>(*grid_, *connectivity_, cost_, false);
 }
 
 // 2D occupancyGrid callback
@@ -591,19 +605,17 @@ void Dsp::computeColumnHeightCost(int x, int y)
     }
 }
 
-// Pushes the effective cost of every voxel in one column to the search graph (changed ones only).
+// Pushes the effective cost of every voxel in one column to the search grid (changed ones only).
 void Dsp::syncColumnCosts(int x, int y)
 {
-    if (!gdsl_) {
+    if (!grid_) {
         return;
     }
     for (int z = 0; z < height_voxel; z++) {
         const int idx = voxelIndex(x, y, z);
         const double cost = effectiveCost(idx);
         if (cost != graph_cost_[idx]) {
-            // Use the voxel centre so DSL's floor() lands in the right cell.
-            gdsl_->SetCost(Eigen::Vector3d(x + 0.5, y + 0.5, z + 0.5), cost);
-            graph_cost_[idx] = cost;
+            setGridCost(idx, cost);
         }
     }
 }
@@ -682,7 +694,7 @@ bool Dsp::heightExempt(int idx) const
 
 void Dsp::updateHeightExemption()
 {
-    if (!heightLimitsEnabled() || height_voxel <= 1 || !gdsl_ || height_blocked_.empty()) {
+    if (!heightLimitsEnabled() || height_voxel <= 1 || !grid_ || height_blocked_.empty()) {
         return;
     }
     int column = -1, z_lo = 0, z_hi = -1;
@@ -767,7 +779,7 @@ void Dsp::floorHeightCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg
     external_floor_ = std::move(floor);
 
     // Re-apply the floor (soft height cost and hard limits) to the columns whose floor moved.
-    if (grid_built && gdsl_ && height_voxel > 1) {
+    if (grid_built && grid_ && height_voxel > 1) {
         refreshHeightCosts();
     }
 }
@@ -777,13 +789,13 @@ void Dsp::floorHeightCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg
 void Dsp::buildGraph(){
     RCLCPP_INFO(this->get_logger(), "Building search graph (%d x %d x %d voxels, %zu padding offsets)...",
         length_voxel, width_voxel, height_voxel, padding_offsets_.size());
-    gdsl_.reset();
     connectivity_.reset();
+    grid_.reset();
+    // Only the grid cells (~100 B per voxel) are kept; searches expand them on demand.
     grid_.reset(new dsl::Grid3d(length_voxel, width_voxel, height_voxel,
         graph_cost_.data(),
         1, 1, 1, 1, DSP_OCCUPIED + 1));
     connectivity_.reset(new dsl::Grid3dConnectivity(*grid_));
-    gdsl_.reset(new dsl::GridSearch<3>(*grid_, *connectivity_, cost_, true));
     RCLCPP_INFO(this->get_logger(), "Graph built");
 }
 
@@ -806,7 +818,7 @@ void Dsp::handleSetStartOdom(const nav_msgs::msg::Odometry::SharedPtr msg)
 void Dsp::request_cost(const std::shared_ptr<dsp_interfaces::srv::PathCost::Request> req, std::shared_ptr<dsp_interfaces::srv::PathCost::Response> res){
     std::lock_guard<std::mutex> lock(planning_mutex_);
 
-    if (!grid_built || !gdsl_) {
+    if (!grid_built || !grid_) {
         RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
             "path_cost requested before a map was received");
         return;
@@ -856,18 +868,14 @@ void Dsp::request_cost(const std::shared_ptr<dsp_interfaces::srv::PathCost::Requ
         return;
     }
 
-    // A separate search over the shared grid, so cost queries never disturb the incremental
-    // D* Lite state of gdsl_ (the path being flown). SetCost on gdsl_ writes through to grid_,
-    // so this search sees the current map.
-    // expand = false: only cells the search reaches are built. Expanding the whole grid up front
-    // cost ~0.65 s per query regardless of path length; the result is the same path and cost.
-    dsl::GridSearch<3> query_search(*grid_, *connectivity_, cost_, false);
-    if (!query_search.SetStart(grid_start) || !query_search.SetGoal(grid_goal)) {
+    // A fresh search over the shared grid (current map costs); freed when it goes out of scope.
+    const auto query_search = makeSearch();
+    if (!query_search->SetStart(grid_start) || !query_search->SetGoal(grid_goal)) {
         return;
     }
 
     dsl::GridPath<3> path;
-    query_search.Plan(path);
+    query_search->Plan(path);
     res->cost = path.cost;
     nav_msgs::msg::Path ros_path = dspPathToRosMsg(path,false);
     res->path = ros_path;
@@ -994,7 +1002,7 @@ void Dsp::handleSetGoal(const std::shared_ptr<dsp_interfaces::srv::SetGoal::Requ
 
 // Plans from the drone's current position to the goal and stores/publishes the path.
 bool Dsp::planPath(){
-    if(!grid_built || !gdsl_ || !has_goal_){
+    if(!grid_built || !grid_ || !has_goal_){
         return false;
     }
 
@@ -1027,12 +1035,15 @@ bool Dsp::planPath(){
         reportPlanningFailure("Goal is outside the height limits above the floor.");
         return false;
     }
-    if(!setSG(start_pos, goal_pos)){
+    // Every (re)plan is a fresh search from the drone (no incremental D* Lite graph is kept,
+    // which saved GBs of RAM); it is freed at the end of this function.
+    const auto search = makeSearch();
+    if(!setSG(*search, start_pos, goal_pos)){
         return false;
     }
 
     dsl::GridPath<3> new_path;
-    if (!gdsl_->Plan(new_path) || new_path.cells.empty()) {
+    if (!search->Plan(new_path) || new_path.cells.empty()) {
         reportPlanningFailure("DSP was unable to find a path to the requested goal.");
         return false;
     }
@@ -1040,7 +1051,7 @@ bool Dsp::planPath(){
     path_ = new_path;
     // Short paths are published unsplined (see publishAllPaths); DSL needs >= 3 points.
     if (path_.cells.size() > 3) {
-        gdsl_->SplinePath(path_, splinepath_, spline_step_);
+        search->SplinePath(path_, splinepath_, spline_step_);
     }
     path_msg_ = dspPathToRosMsg(path_, false);
     path_msg_.header.stamp = this->now();
@@ -1080,7 +1091,7 @@ void Dsp::reportPlanningFailure(const std::string &message)
         });
 }
 
-bool Dsp::setSG(Eigen::Vector3d start, Eigen::Vector3d goal){
+bool Dsp::setSG(dsl::GridSearch<3> &search, Eigen::Vector3d start, Eigen::Vector3d goal){
 
     Eigen::Vector3d grid_start = posRes(start);
     Eigen::Vector3d grid_goal = posRes(goal);
@@ -1090,10 +1101,6 @@ bool Dsp::setSG(Eigen::Vector3d start, Eigen::Vector3d goal){
             point(2) >= 0.0 && point(2) < height_voxel;
     };
 
-    if (!gdsl_) {
-        reportPlanningFailure("DSP planner is not initialized.");
-        return false;
-    }
     if (!valid_grid_point(grid_start) || !valid_grid_point(grid_goal)) {
         reportPlanningFailure("Planning request is outside the DSP map.");
         return false;
@@ -1106,12 +1113,12 @@ bool Dsp::setSG(Eigen::Vector3d start, Eigen::Vector3d goal){
         reportPlanningFailure("Start and goal poses are in the same grid cell.");
         return false;
     }
-    if (!gdsl_->SetStart(grid_start))
+    if (!search.SetStart(grid_start))
     {
         reportPlanningFailure("DSP failed to set the planning start.");
         return false;
     }
-    if (!gdsl_->SetGoal(grid_goal))
+    if (!search.SetGoal(grid_goal))
     {
         reportPlanningFailure("DSP failed to set the planning goal.");
         return false;

@@ -89,14 +89,14 @@ frontier_viewpoint_selection:
   information_weight: 1.0
   # Penalty per metre of DSP path. Higher: nearest-first, short hops. Lower: chases high scores
   # far away. The main counterweight to the Gaussian bonus.
-  path_distance_weight: 0.8
+  path_distance_weight: 10.0
   # Spatial Gaussian bonus: the strongest term (15 ~ the score of a 3-5 m^2 frontier).
   #   viewpoint_mean: pulls towards the centre of all remaining viewpoints (outer ones last)
   #   robot:          bonus for being close to the drone (adds to path_distance_weight)
   #   fixed:          pulls towards gaussian_fixed_mean_x/y/z (advanced.yaml)
   gaussian_mean_mode: fixed
-  gaussian_weight: 15.0
-  gaussian_sigma_xy: 8.0
+  gaussian_weight: 250.0
+  gaussian_sigma_xy: 20.0
   # Route search: pairwise DSP costs are requested between the best N viewpoints (N*(N-1)
   # edges, 56 for 8) before a goal is committed. The drone hovers while they come in
   # (~5-15 s for 8). Lower: faster decisions, shorter look-ahead. <= 1: plain one-step choice.
@@ -148,8 +148,18 @@ ego_planner:
 human_detection:
   # Detection confidence threshold [0..1].
   conf: 0.6
-  # Number of consecutive frames with a detection before exploration is finished. Any class
-  # counts (including unknown_0), so raise this to be safer against false positives.
+  # Number of consecutive frames with a detection before exploration is finished. Only the
+  # allowed_classes count; raise this to be safer against false positives.
   min_detections: 10
+  # Classes the detector reports (others are not drawn, published or counted). Keys are a
+  # posture - standing, sitting, lying, unknown (= unknown_0) - or an exact model class name,
+  # standing/sitting/lying + _20/_40/_70/_100 (% of the person visible), which overrides its
+  # posture, e.g. standing_20: false. Classes not listed are not allowed. Remove the whole
+  # dictionary to detect every class.
+  allowed_classes:
+    standing: true
+    sitting: false
+    lying: false
+    unknown: false
   # Inference device: '0' = first GPU, 'cpu' = CPU.
   device: '0'

@@ -12,8 +12,10 @@ from matplotlib import colormaps
 from matplotlib.colors import ListedColormap, LogNorm, Normalize, PowerNorm
 from scipy.ndimage import gaussian_filter
 
-# Grids are kept below this many cells per axis; the resolution is coarsened if needed.
-MAX_CELLS_PER_AXIS = 2000
+# Grids are kept below this many cells per axis; the resolution is coarsened if needed. ~1000 is
+# about the canvas width in pixels, so finer grids cost RAM (grid + filtered copy + RGBA render)
+# without showing more detail.
+MAX_CELLS_PER_AXIS = 1000
 WEIGHTS = {
     'time': ('time spent', 's/m²'),
     'path': ('path flown', 'm/m²'),
@@ -61,6 +63,7 @@ def points_density(x, y, weights, resolution, sigma):
     x_edges = np.arange(x_min, x_max + resolution, resolution)
     y_edges = np.arange(y_min, y_max + resolution, resolution)
     grid, _, _ = np.histogram2d(x, y, bins=[x_edges, y_edges], weights=weights)
+    grid = grid.astype(np.float32)  # half the memory of float64; plenty for a colour map
     if sigma > 0.0:
         grid = gaussian_filter(grid, sigma / resolution, mode='constant', truncate=4.0)
     return grid / (resolution * resolution), x_edges, y_edges, resolution
@@ -77,7 +80,6 @@ def covered_area(trajectory, cell=1.0):
 def draw(fig, ax, cax, trajectory, resolution, sigma, *, weighting='time', scale='sqrt', show_path=True,
          pose=None, viewpoints=None, title=None, frame=''):
     ax.clear()
-    cax.clear()
     ax.set_facecolor('#f4f4f4')
     ax.set_xlabel(f'x [m]{" (" + frame + ")" if frame else ""}')
     ax.set_ylabel('y [m]')
@@ -102,7 +104,6 @@ def draw_coverage(fig, ax, cax, coverage, resolution, sigma, *, scale='sqrt', tr
                   pose=None, title=None, frame=''):
     """Camera coverage: coverage rows are (x, y, seconds in view) per cell of the coverage grid."""
     ax.clear()
-    cax.clear()
     ax.set_facecolor('#f4f4f4')
     ax.set_xlabel(f'x [m]{" (" + frame + ")" if frame else ""}')
     ax.set_ylabel('y [m]')
@@ -145,12 +146,16 @@ def draw_density(fig, ax, cax, result, scale, colorbar_label):
     image = ax.imshow(shown, origin='lower', extent=(x_edges[0], x_edges[-1], y_edges[0], y_edges[-1]),
                       cmap=CMAP, norm=norm, interpolation='bilinear', zorder=1)
     cax.set_visible(True)
-    # fig.colorbar wraps cax's axes locator every call; restore the original first, or the wrappers
-    # nest once per redraw until drawing hits Python's recursion limit.
-    if not hasattr(cax, '_p7_orig_locator'):
-        cax._p7_orig_locator = cax.get_axes_locator()
-    cax.set_axes_locator(cax._p7_orig_locator)
-    fig.colorbar(image, cax=cax, label=colorbar_label)
+    # One Colorbar per cax for the lifetime of the figure, re-pointed at the new image every redraw.
+    # Creating a new one per redraw leaks: each Colorbar patches cax (cla, locator, pan/zoom methods)
+    # and the old ones stay reachable, each holding its image with the full density grid and RGBA
+    # cache (~15 MB per redraw with matplotlib 3.11, i.e. GBs within minutes).
+    colorbar = getattr(cax, '_p7_colorbar', None)
+    if colorbar is None:
+        cax._p7_colorbar = fig.colorbar(image, cax=cax, label=colorbar_label)
+    else:
+        colorbar.update_normal(image)
+        colorbar.set_label(colorbar_label)
 
 
 def draw_overlays(ax, trajectory, pose, show_path, resolution, viewpoints=None):

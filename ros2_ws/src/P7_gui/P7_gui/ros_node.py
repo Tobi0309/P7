@@ -303,7 +303,8 @@ class GuiNode(Node):
     def _coverage_cb(self, msg):
         points = point_cloud2.read_points_numpy(msg, field_names=('x', 'y', 'intensity'), skip_nans=True)
         with self.lock:
-            self.coverage = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+            # Replaced, never modified in place, so readers may keep the reference without copying.
+            self.coverage = np.asarray(points, dtype=np.float32).reshape(-1, 3)
             self.coverage_frame = msg.header.frame_id
             self.coverage_received = time.monotonic()
 
