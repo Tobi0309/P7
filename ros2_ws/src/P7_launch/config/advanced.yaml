@@ -259,7 +259,7 @@ frontier_viewpoint_selection:
   # Minimum gap between requests; the next one is sent as soon as the previous answer arrives.
   dsp_request_interval_seconds: 0.05
   dsp_service_timeout_seconds: 4.0
-  # A failed edge is not asked again for this long.
+  # A failed or timed-out edge is not asked again for this long (also across new batches).
   failed_path_retry_seconds: 10.0
   # Cache lifetimes. Costs are cleared on every batch and commit anyway; the drone-to-viewpoint
   # one must outlast route_initial_pairwise_wait_seconds.
@@ -289,7 +289,9 @@ frontier_viewpoint_selection:
   batch_timeout_seconds: 60.0
   # Pause before a new batch when no goal could be selected.
   batch_retry_seconds: 3.0
-  # Give up selecting (new batch) if no goal is committed within this time.
+  # No goal committed within this time: commit the best route with the DSP costs known so far,
+  # or, if no drone-to-viewpoint cost is known yet, compute a new batch. Keep it above
+  # route_initial_pairwise_wait_seconds (basic.yaml).
   selection_timeout_seconds: 20.0
 
   enable_diagnostics: true

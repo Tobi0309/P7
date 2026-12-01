@@ -120,7 +120,7 @@ private:
     void abandonGoal(const char *reason);
     void completeGoal();
     void requestBatch(const char *reason);
-    void clearCosts();
+    void clearCosts(bool clear_failures = false);
     bool withinPosition() const;
     double yawError() const;
     bool arrived() const;

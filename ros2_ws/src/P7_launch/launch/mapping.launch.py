@@ -65,35 +65,35 @@ def generate_launch_description():
         }.items()
     )
 
-    octomap_node = Node(
-            package='octomap_server',
-            executable='octomap_server_node',
-            name='octomap_server',
-            output='log', #'screen',
-            parameters=[{
-                'frame_id': f'camera_init',
-                'resolution': 0.5,
-                'base_frame_id': f'body',
-                'filter_speckles': True,
-                # 'filter_ground_plane': True,
-                # 'ground_filter.angle': 0.3,
-                # 'ground_filter.distance': 0.3,
-                # 'ground_filter.plane_distance': 1.0,
-                'sensor_model.max_range': 10.0,
-                # 'point_cloud_max_z': 1.0,
-                # 'point_cloud_min_z': -0.5,  
-            }],
-            remappings=[
-                ('cloud_in', '/cloud_registered_body'),
-                # ('/projected_map', 'map'),
-                # ('/octomap_binary', 'octomap_binary'),
-                # ('/octomap_full', 'octomap_full'),
-                # ('/octomap_point_cloud_centers', 'octomap_point_cloud_centers'),
-                # ('/occupied_cells_vis_array', 'occupied_cells_vis_array'),
-                # ('/free_cells_vis_array', 'free_cells_vis_array'),
-            ],
-            condition=IfCondition(LaunchConfiguration('global_octomap')),
-        )
+    # octomap_node = Node(
+    #         package='octomap_server',
+    #         executable='octomap_server_node',
+    #         name='octomap_server',
+    #         output='log', #'screen',
+    #         parameters=[{
+    #             'frame_id': f'camera_init',
+    #             'resolution': 0.5,
+    #             'base_frame_id': f'body',
+    #             'filter_speckles': True,
+    #             # 'filter_ground_plane': True,
+    #             # 'ground_filter.angle': 0.3,
+    #             # 'ground_filter.distance': 0.3,
+    #             # 'ground_filter.plane_distance': 1.0,
+    #             'sensor_model.max_range': 10.0,
+    #             # 'point_cloud_max_z': 1.0,
+    #             # 'point_cloud_min_z': -0.5,  
+    #         }],
+    #         remappings=[
+    #             ('cloud_in', '/cloud_registered_body'),
+    #             # ('/projected_map', 'map'),
+    #             # ('/octomap_binary', 'octomap_binary'),
+    #             # ('/octomap_full', 'octomap_full'),
+    #             # ('/octomap_point_cloud_centers', 'octomap_point_cloud_centers'),
+    #             # ('/occupied_cells_vis_array', 'occupied_cells_vis_array'),
+    #             # ('/free_cells_vis_array', 'free_cells_vis_array'),
+    #         ],
+    #         condition=IfCondition(LaunchConfiguration('global_octomap')),
+    #     )
 
     # Keeps only LiDAR points inside the camera image; feeds octomap_node_fov_filtered.
     pointcloud_fov_filter = Node(
@@ -118,8 +118,18 @@ def generate_launch_description():
                 # 'ground_filter.distance': 0.3,
                 # 'ground_filter.plane_distance': 1.0,
                 'sensor_model.max_range': 10.0,
+                # The camera sees the floor only at grazing angles (17-30 deg down at 3 m), so rays
+                # to far floor points pass through the top of nearer floor voxels and wear them down
+                # to free; a free floor voxel has unknown space below it and becomes a permanent
+                # floor frontier. A weaker miss (default 0.4) and stronger hit (default 0.7) make an
+                # observed floor voxel take ~2-3x more pass-throughs to flip (synthetic flat-floor
+                # test: 10 % -> 3 % of floor voxels). Occupancy threshold stays 0.5: lowering it
+                # turns barely observed air at the map edge into phantom obstacles.
+                # Side effect: false hits (noise, leaves, drift ghosts) also clear ~2x slower.
+                'sensor_model.hit': 0.8,
+                'sensor_model.miss': 0.45,
                 # 'point_cloud_max_z': 1.0,
-                # 'point_cloud_min_z': -0.5,  
+                # 'point_cloud_min_z': -0.5,
             }],
             remappings=[
                 ('cloud_in', '/cloud_registered_body_fov_filtered'),
@@ -153,13 +163,13 @@ def generate_launch_description():
         set_use_sim_time,
         fastlio,
         robot_description,
-        octomap_node,
+        # octomap_node,
         pointcloud_fov_filter,
         octomap_node_fov_filtered,
         imu_propagation,
         odometry_transformer,
         # ros2top: octomap_server is prebuilt, so it is registered by PID from here.
-        *register_process(octomap_node, '/octomap_server', 'OctoMap of the full LiDAR cloud'),
+        # *register_process(octomap_node, '/octomap_server', 'OctoMap of the full LiDAR cloud'),
         *register_process(octomap_node_fov_filtered, '/octomap_server',
                           'OctoMap of the camera-FOV filtered cloud (*_filtered topics)'),
     ])

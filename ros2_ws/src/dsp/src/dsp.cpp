@@ -56,6 +56,9 @@ Dsp::Dsp() : Node("dsp")
     this->declare_parameter("max_height_above_ground", 1.0e9);
     // Floor [m, odom frame] for columns without any floor estimate (take-off level).
     this->declare_parameter("default_floor_height", 0.0);
+    // /dsp/path_cost only: a query gives up (no path) after expanding this many voxels; 0 = no
+    // limit. Bounds the time spent on viewpoints that are not reachable through known space.
+    this->declare_parameter("path_cost_max_expansions", 100000);
     min_height_above_ground_ = this->get_parameter("min_height_above_ground").as_double();
     max_height_above_ground_ = this->get_parameter("max_height_above_ground").as_double();
     default_floor_height_ = this->get_parameter("default_floor_height").as_double();
@@ -869,13 +872,25 @@ void Dsp::request_cost(const std::shared_ptr<dsp_interfaces::srv::PathCost::Requ
     }
 
     // A fresh search over the shared grid (current map costs); freed when it goes out of scope.
-    const auto query_search = makeSearch();
-    if (!query_search->SetStart(grid_start) || !query_search->SetGoal(grid_goal)) {
+    const int64_t max_expansions = this->get_parameter("path_cost_max_expansions").as_int();
+    LimitedGridSearch query_search(*grid_, *connectivity_, cost_,
+                                   static_cast<std::size_t>(std::max<int64_t>(0, max_expansions)));
+    if (!query_search.SetStart(grid_start) || !query_search.SetGoal(grid_goal)) {
         return;
     }
 
     dsl::GridPath<3> path;
-    query_search->Plan(path);
+    try {
+        query_search.Plan(path);
+    } catch (const LimitedGridSearch::LimitReached &) {
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+            "path_cost (%.2f, %.2f, %.2f) -> (%.2f, %.2f, %.2f): no path within %ld expanded voxels "
+            "(path_cost_max_expansions); answered as unreachable.",
+            req->start.x, req->start.y, req->start.z, req->stop.x, req->stop.y, req->stop.z,
+            static_cast<long>(max_expansions));
+        return;
+    }
+    RCLCPP_DEBUG(this->get_logger(), "path_cost: %zu voxels expanded.", query_search.expansions());
     res->cost = path.cost;
     nav_msgs::msg::Path ros_path = dspPathToRosMsg(path,false);
     res->path = ros_path;

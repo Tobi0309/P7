@@ -98,17 +98,20 @@ frontier_viewpoint_selection:
   gaussian_weight: 250.0
   gaussian_sigma_xy: 20.0
   # Route search: pairwise DSP costs are requested between the best N viewpoints (N*(N-1)
-  # edges, 56 for 8) before a goal is committed. The drone hovers while they come in
-  # (~5-15 s for 8). Lower: faster decisions, shorter look-ahead. <= 1: plain one-step choice.
-  pairwise_cost_candidates: 4
-  # Upper bound on that wait; after it the goal is committed with the costs known so far.
-  route_initial_pairwise_wait_seconds: 20.0
+  # edges: 6 for 3, 12 for 4) before a goal is committed. The drone hovers while they come in.
+  # Lower: faster decisions, shorter look-ahead. <= 1: plain one-step choice.
+  pairwise_cost_candidates: 1
+  # Upper bound on that wait; after it the goal is committed with the costs known so far. It
+  # starts once the first drone-to-viewpoint costs are in, so keep it well below
+  # selection_timeout_seconds (advanced.yaml, 20 s): when the selection timeout comes first, the
+  # goal is committed on whatever costs are known at that point.
+  route_initial_pairwise_wait_seconds: 8.0
   # Arrival: position AND yaw must be held this close. If the controller cannot reach the yaw,
   # the drone never "arrives" and waits navigation_no_progress_timeout_seconds instead.
   arrival_position_tolerance: 0.5
   arrival_yaw_tolerance_deg: 10.0
   # Dwell after arrival so the map can take in what the camera sees, before the next batch.
-  observation_settle_seconds: 2.0
+  observation_settle_seconds: 0.0
   # A goal without progress for this long is abandoned (and put on cooldown).
   navigation_no_progress_timeout_seconds: 50.0
   # Reached / failed goals are skipped for this long (by frontier id).
@@ -125,6 +128,12 @@ dsp:
   plan_rate: 0.2
   # How far along the path the look-ahead goal sent to ego-planner is [voxels of 0.5 m].
   goal_voxels_ahead: 12
+  # Path-cost queries (the selector's route costs) give up after expanding this many voxels and
+  # answer "no path". Unknown and blocked voxels stay in DSP's graph at a high cost, so a viewpoint
+  # not reachable through known free space otherwise expands most of the map first (seconds per
+  # query, making the selector time out). Lower: faster, but long detours may be reported as
+  # unreachable. 0 = no limit. The flown path (dsp/set_goal) is never limited.
+  path_cost_max_expansions: 10000
 
 
 # -------------------------------------------------------------------------------------------------

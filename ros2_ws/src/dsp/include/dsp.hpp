@@ -54,6 +54,35 @@ public:
     }
 };
 
+// GridSearch that gives up after expanding max_expansions voxels (0 = no limit). DSL keeps
+// blocked and unknown voxels in the graph at a high cost, so a goal that is not reachable through
+// known free space is only "found" after the search has expanded every cheaper voxel, which can
+// be most of the grid (seconds per query). The limit makes such queries fail quickly.
+class LimitedGridSearch : public dsl::GridSearch<3>
+{
+public:
+    struct LimitReached {};
+
+    LimitedGridSearch(const dsl::Grid<3> &grid, const dsl::GridConnectivity<3> &connectivity,
+                      const dsl::GridCost<3> &cost, std::size_t max_expansions)
+        : dsl::GridSearch<3>(grid, connectivity, cost, false), max_expansions_(max_expansions) {}
+
+    bool Expand(CellVertex &from, bool fwd = true) override
+    {
+        if (max_expansions_ > 0 && !(fwd ? from.succExpanded : from.predExpanded)
+            && ++expansions_ > max_expansions_) {
+            throw LimitReached{};  // caught in request_cost; the search object is discarded
+        }
+        return dsl::GridSearch<3>::Expand(from, fwd);
+    }
+
+    std::size_t expansions() const { return expansions_; }
+
+private:
+    std::size_t max_expansions_;
+    std::size_t expansions_{0};
+};
+
 class Dsp : public rclcpp::Node
 {
 public:

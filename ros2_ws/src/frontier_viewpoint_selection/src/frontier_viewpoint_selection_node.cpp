@@ -257,7 +257,7 @@ void FrontierViewpointSelection::finishCb(const std::shared_ptr<Trigger::Request
     goal_id_.reset();
     order_.clear();
     batch_requested_ = false;
-    clearCosts();
+    clearCosts(true);
     sendHoldPose();
     publishStatus();
     RCLCPP_INFO(get_logger(), "Selector entered terminal FINISHED state.");
@@ -844,9 +844,14 @@ void FrontierViewpointSelection::refreshQueries() {
     }
 }
 
-void FrontierViewpointSelection::clearCosts() {
+void FrontierViewpointSelection::clearCosts(bool clear_failures) {
     costs_.clear();
-    failed_until_.clear();
+    // Failed (and timed-out) edges are kept by default until their failed_path_retry_seconds
+    // back-off ends, also across batches: otherwise every new batch asks DSP for the same
+    // unreachable or slow edges again.
+    if (clear_failures) {
+        failed_until_.clear();
+    }
     queue_.clear();
     queued_.clear();
     ++cost_request_token_;
@@ -959,6 +964,18 @@ void FrontierViewpointSelection::processStateMachine() {
     if (state_ == State::SELECT_GOAL) {
         const auto candidates = shortlist();
         const bool timed_out = std::chrono::duration<double>(current - select_started_).count() > selection_timeout_;
+        if (!candidates.empty() && timed_out) {
+            // Commit with the costs known so far rather than discarding them: a new batch has
+            // nearly the same viewpoints and would ask DSP for the same slow edges again.
+            const auto order = planOrder(false);
+            if (!order.empty()) {
+                const auto [resolved_pairs, total_pairs] = pairwiseEdgeProgress(candidates);
+                RCLCPP_WARN(get_logger(), "Selection timeout (%.0f s): committing with the DSP costs known so far (%d/%d pairwise).", selection_timeout_, resolved_pairs, total_pairs);
+                order_ = order;
+                startGoal(order.front());
+                return;
+            }
+        }
         if (candidates.empty() || timed_out) {
             RCLCPP_WARN(get_logger(), "No goal selected (%s); computing a new batch.", candidates.empty() ? "no viewpoints available" : "no verified DSP route in time");
             clearCosts();
