@@ -4,7 +4,10 @@
 
 #include <nlohmann/json.hpp>
 #include <ros2top/ros2top.hpp>
+#include <rclcpp/executors/multi_threaded_executor.hpp>
+#include <atomic>
 #include <chrono>
+#include <future>
 
 #include <limits>
 #include <stdexcept>
@@ -56,6 +59,10 @@ Dsp::Dsp() : Node("dsp")
     this->declare_parameter("max_height_above_ground", 1.0e9);
     // Floor [m, odom frame] for columns without any floor estimate (take-off level).
     this->declare_parameter("default_floor_height", 0.0);
+    // dsp/path_costs: threads for the searches, and whether legs from earlier requests are kept
+    // while the map changes since then provably cannot have changed their cost.
+    cost_query_threads_ = std::max<int>(1, static_cast<int>(this->declare_parameter("cost_query_threads", 4)));
+    reuse_leg_costs_ = this->declare_parameter("reuse_leg_costs", true);
     min_height_above_ground_ = this->get_parameter("min_height_above_ground").as_double();
     max_height_above_ground_ = this->get_parameter("max_height_above_ground").as_double();
     default_floor_height_ = this->get_parameter("default_floor_height").as_double();
@@ -125,6 +132,15 @@ Dsp::Dsp() : Node("dsp")
     cost_srv_ = this->create_service<dsp_interfaces::srv::PathCost>("/dsp/path_cost",
     std::bind(&Dsp::request_cost, this, std::placeholders::_1, std::placeholders::_2));
 
+    cost_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    costs_srv_ = this->create_service<dsp_interfaces::srv::PathCosts>("/dsp/path_costs",
+        std::bind(&Dsp::requestCosts, this, std::placeholders::_1, std::placeholders::_2),
+        rclcpp::ServicesQoS(), cost_group_);
+
+#ifndef __OPTIMIZE__
+    RCLCPP_WARN(this->get_logger(), "Compiled without optimisation; rebuild with -DCMAKE_BUILD_TYPE=Release.");
+#endif
+
     // Planning failures are pushed to this receiver (frontier_viewpoint_selection serves it).
     planning_failure_client_ = this->create_client<std_srvs::srv::Trigger>("/dsp/planning_failure");
 
@@ -133,7 +149,7 @@ Dsp::Dsp() : Node("dsp")
         {"version", "0.2.0"},
         {"node_type", "path_planner"},
         {"topics_published", "dsp/path, dsp/spline_path, dsp/occupancy_map, /move_base_simple/goal"},
-        {"services", "/dsp/path_cost, /dsp/set_goal"},
+        {"services", "/dsp/path_cost, /dsp/path_costs, /dsp/set_goal"},
         {"services_consumed", "/dsp/planning_failure"}
     };
     ros2top_registered_ = ros2top::register_node("/" + std::string(get_name()), node_info);
@@ -280,6 +296,12 @@ double Dsp::effectiveCost(int idx) const
 // (see makeSearch), so there is no persistent search graph to update.
 void Dsp::setGridCost(int idx, double cost)
 {
+    if (cost > graph_cost_[idx]) {
+        changes_.raise(idx);
+    } else if (cost < graph_cost_[idx] && cost < dsp_unknown_) {
+        changes_.lower(idx);
+    }
+    ++cost_revision_;
     graph_cost_[idx] = cost;
     // DSL's grid uses the same x-fastest index as voxelIndex. All cells exist, because the grid
     // is built with maxCost above DSP_OCCUPIED.
@@ -299,6 +321,36 @@ void Dsp::syncGraphCosts()
         const double cost = effectiveCost(idx);
         if (cost != graph_cost_[idx]) {
             setGridCost(idx, cost);
+        }
+    }
+}
+
+// The grid was rebuilt with a new origin and size. Cells that were already in the old grid keep the
+// time of their last change unless their cost differs now; cells new to the grid count as lowered.
+void Dsp::carryOverChanges(const std::vector<double> &old_cost)
+{
+    const ChangeLog old = changes_;
+    const Lattice origin{static_cast<int32_t>(std::lround(pmin(0) / res_octomap)),
+                         static_cast<int32_t>(std::lround(pmin(1) / res_octomap)),
+                         static_cast<int32_t>(std::lround(pmin(2) / res_octomap))};
+    changes_.layout(origin, length_voxel, width_voxel, height_voxel);
+    ++cost_revision_;
+    const bool comparable = !old_cost.empty() && old_cost.size() == old.raised.size();
+    for (int z = 0; z < height_voxel; z++) {
+        for (int y = 0; y < width_voxel; y++) {
+            for (int x = 0; x < length_voxel; x++) {
+                const int idx = voxelIndex(x, y, z);
+                const double now = graph_cost_[idx];
+                const int64_t before = comparable ? old.index({origin[0] + x, origin[1] + y, origin[2] + z}) : -1;
+                if (before >= 0) {
+                    changes_.raised[idx] = now > old_cost[before] ? changes_.version : old.raised[before];
+                    if (now < old_cost[before] && now < dsp_unknown_) {
+                        changes_.lower(idx);
+                    }
+                } else if (now < dsp_unknown_) {
+                    changes_.lower(idx);
+                }
+            }
         }
     }
 }
@@ -335,7 +387,9 @@ void Dsp::occupancy_grid_callback(const nav_msgs::msg::OccupancyGrid::SharedPtr 
         && (new_min - pmin).cwiseAbs().maxCoeff() < 0.5 * res
         && std::abs(padding - padding_m_) < 1e-9;
 
+    changes_.nextVersion();
     if (!same_layout) {
+        legs_outdated_ = true;
         res_octomap = res;
         pmin = new_min;
         length_voxel = nx;
@@ -371,6 +425,7 @@ void Dsp::occupancy_grid_callback(const nav_msgs::msg::OccupancyGrid::SharedPtr 
         for (size_t i = 0; i < occupancy_map.size(); i++) {
             graph_cost_[i] = effectiveCost(i);
         }
+        carryOverChanges({});
         buildGraph();
         grid_built = true;
     }
@@ -378,8 +433,7 @@ void Dsp::occupancy_grid_callback(const nav_msgs::msg::OccupancyGrid::SharedPtr 
 
 // octomap 3D callback
 void Dsp::octomap_data_callback(const octomap_msgs::msg::Octomap::SharedPtr msg) {
-    std::lock_guard<std::mutex> lock(planning_mutex_);
-
+    // Decoding the message does not touch the planner, so cost queries need not wait for it.
     std::unique_ptr<octomap::AbstractOcTree> abstract_tree(octomap_msgs::msgToMap(*msg));
     const octomap::OcTree *tree = dynamic_cast<octomap::OcTree*>(abstract_tree.get());
     if (!tree) {
@@ -390,6 +444,8 @@ void Dsp::octomap_data_callback(const octomap_msgs::msg::Octomap::SharedPtr msg)
         return;
     }
 
+    std::lock_guard<std::mutex> lock(planning_mutex_);
+    changes_.nextVersion();
     dsp_unknown_ = this->get_parameter("DSP_UNKNOWN").as_int();
     const double padding = this->get_parameter("obstacle_padding").as_double();
     const double res = tree->getResolution();
@@ -425,6 +481,10 @@ void Dsp::octomap_data_callback(const octomap_msgs::msg::Octomap::SharedPtr msg)
         const int margin_xy = std::max(0, static_cast<int>(std::ceil(this->get_parameter("grid_margin_xy_m").as_double() / res - 1e-9)));
         const int margin_z = std::max(0, static_cast<int>(std::ceil(this->get_parameter("grid_margin_z_m").as_double() / res - 1e-9)));
         const auto started = std::chrono::steady_clock::now();
+        if (!grid_built || std::abs(res - res_octomap) > 1e-9) {
+            legs_outdated_ = true;
+            graph_cost_.clear();  // nothing to compare the new costs with
+        }
         res_octomap = res;
         pmin = new_min - Eigen::Vector3d(margin_xy, margin_xy, margin_z) * res;
         length_voxel = nx + 2 * margin_xy;
@@ -478,10 +538,13 @@ void Dsp::buildGDSP(const octomap::OcTree &tree)
     buildHeightMap();
     buildHeightCostMap();
 
+    std::vector<double> old_cost;
+    old_cost.swap(graph_cost_);
     graph_cost_.resize(occupancy_map.size());
     for (size_t i = 0; i < occupancy_map.size(); i++) {
         graph_cost_[i] = effectiveCost(i);
     }
+    carryOverChanges(old_cost);
     // The whole graph is built from the current costs, so no column is pending.
     std::fill(dirty_column_.begin(), dirty_column_.end(), 0);
     buildGraph();
@@ -714,6 +777,7 @@ void Dsp::updateHeightExemption()
     if (column == exempt_column_ && z_lo == exempt_z_lo_ && z_hi == exempt_z_hi_) {
         return;
     }
+    changes_.nextVersion();
     const int old_column = exempt_column_;
     exempt_column_ = column;
     exempt_z_lo_ = z_lo;
@@ -777,6 +841,7 @@ void Dsp::floorHeightCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg
     floor.y0 = y_first - 0.5 * floor.res;
     floor.valid = true;
     external_floor_ = std::move(floor);
+    changes_.nextVersion();
 
     // Re-apply the floor (soft height cost and hard limits) to the columns whose floor moved.
     if (grid_built && grid_ && height_voxel > 1) {
@@ -882,6 +947,214 @@ void Dsp::request_cost(const std::shared_ptr<dsp_interfaces::srv::PathCost::Requ
     res->distance = path_distance(ros_path);
 
     return;
+}
+
+// Copy of the grid costs for the path-cost searches, with a border of blocked cells.
+std::shared_ptr<const flat::CostGrid> Dsp::costSnapshot()
+{
+    if (cost_snapshot_ && cost_snapshot_revision_ == cost_revision_) {
+        return cost_snapshot_;
+    }
+    auto grid = std::make_shared<flat::CostGrid>();
+    grid->nx = length_voxel + 2;
+    grid->ny = width_voxel + 2;
+    grid->nz = height_voxel + 2;
+    grid->cost.assign(static_cast<size_t>(grid->nx) * grid->ny * grid->nz, flat::CostGrid::BLOCKED);
+    for (int z = 0; z < height_voxel; z++) {
+        for (int y = 0; y < width_voxel; y++) {
+            const int row = voxelIndex(0, y, z);
+            float *out = &grid->cost[grid->index(1, y + 1, z + 1)];
+            for (int x = 0; x < length_voxel; x++) {
+                if (graph_cost_[row + x] < dsp_unknown_) {
+                    out[x] = static_cast<float>(graph_cost_[row + x]);
+                } else if (occupancy_map[row + x] == DSP_OCCUPIED) {
+                    out[x] = flat::CostGrid::OCCUPIED;
+                }
+            }
+        }
+    }
+    cost_snapshot_ = grid;
+    cost_snapshot_revision_ = cost_revision_;
+    return cost_snapshot_;
+}
+
+void Dsp::requestCosts(const std::shared_ptr<dsp_interfaces::srv::PathCosts::Request> req, std::shared_ptr<dsp_interfaces::srv::PathCosts::Response> res)
+{
+    const auto started = std::chrono::steady_clock::now();
+    const size_t n = req->stops.size();
+
+    // Node i < n is stop i, node n is the start.
+    struct Node
+    {
+        bool inside = false;   // in the grid
+        bool blocked = true;   // not traversable
+        int cell = -1;         // index in the snapshot (which has a border of one cell)
+        Lattice lattice{0, 0, 0};
+    };
+    std::vector<Node> nodes(n + 1);
+    std::vector<flat::Search> searches;
+    std::shared_ptr<const flat::CostGrid> snapshot;
+    Lattice origin{0, 0, 0};
+    uint32_t version = 0;
+    double resolution = 0.0;
+
+    res->reused = 0;
+    res->computed = 0;
+    const auto setLeg = [&](size_t a, size_t b, double cost, double distance) {
+        if (a == n || b == n) {
+            res->cost[std::min(a, b)] = cost;
+            res->distance[std::min(a, b)] = distance;
+        } else {
+            res->pair_cost[a * n + b] = res->pair_cost[b * n + a] = cost;
+            res->pair_distance[a * n + b] = res->pair_distance[b * n + a] = distance;
+        }
+    };
+
+    {
+        std::lock_guard<std::mutex> lock(planning_mutex_);
+        if (!grid_built || !grid_) {
+            res->success = false;
+            res->message = "No map received yet.";
+            return;
+        }
+        // Legs may start at the drone: keep its column's exemption from the height limits current.
+        Eigen::Vector3d robot_pos;
+        if (lookupRobotPosition(robot_pos)) {
+            setStart(robot_pos);
+        }
+        updateHeightExemption();
+
+        if (legs_outdated_ || !reuse_leg_costs_) {
+            legs_.clear();
+            legs_outdated_ = false;
+        }
+        legs_.beginRequest();
+        origin = changes_.origin;
+        version = changes_.version;
+        resolution = res_octomap;
+        res->cost.assign(n, -1.0);
+        res->distance.assign(n, 0.0);
+        if (req->pairwise) {
+            res->pair_cost.assign(n * n, -1.0);
+            res->pair_distance.assign(n * n, 0.0);
+        }
+
+        const bool planar = !this->get_parameter("use_3d").as_bool();
+        for (size_t i = 0; i <= n; i++) {
+            const geometry_msgs::msg::Point &p = i < n ? req->stops[i] : req->start;
+            const Eigen::Vector3d g = posRes(Eigen::Vector3d(p.x, p.y, planar ? 0.0 : p.z));
+            if (!g.allFinite()) {
+                continue;
+            }
+            const int x = static_cast<int>(std::floor(g(0)));
+            const int y = static_cast<int>(std::floor(g(1)));
+            const int z = static_cast<int>(std::floor(g(2)));
+            if (!inBounds(x, y, z)) {
+                continue;
+            }
+            Node &node = nodes[i];
+            node.inside = true;
+            node.blocked = graph_cost_[voxelIndex(x, y, z)] >= dsp_unknown_;
+            node.cell = ((z + 1) * (width_voxel + 2) + y + 1) * (length_voxel + 2) + x + 1;
+            node.lattice = {origin[0] + x, origin[1] + y, origin[2] + z};
+        }
+
+        // Answer what is known and collect the unknown legs.
+        std::vector<std::vector<size_t>> unknown(n + 1);
+        for (size_t from = req->pairwise ? 0 : n; from <= n; from++) {
+            for (size_t to = from < n ? from + 1 : 0; to < n; to++) {
+                const Node &a = nodes[from];
+                const Node &b = nodes[to];
+                // Only the start may be blocked (a drone inside padding must get out of it).
+                if (!a.inside || !b.inside || b.blocked || (a.blocked && from < n)) {
+                    continue;
+                }
+                if (a.lattice == b.lattice) {
+                    setLeg(from, to, 0.0, 0.0);
+                    continue;
+                }
+                const CachedLeg *known = a.blocked ? nullptr : legs_.find(LegCache::key(a.lattice, b.lattice), changes_);
+                if (known) {
+                    setLeg(from, to, known->cost, known->length * resolution);
+                    res->reused++;
+                } else {
+                    unknown[from].push_back(to);
+                    unknown[to].push_back(from);
+                }
+            }
+        }
+        searches = flat::planSearches(std::move(unknown), nodes[n].blocked ? std::optional<size_t>(n) : std::nullopt);
+        for (size_t i = 0; req->pairwise && i < n; i++) {
+            res->pair_cost[i * n + i] = 0.0;
+        }
+        if (!searches.empty()) {
+            snapshot = costSnapshot();
+        }
+    }
+
+    // The searches only read the snapshot, so they run in parallel and without the lock.
+    const auto run = [&](flat::Search &search, flat::OneToMany &engine) {
+        std::vector<int> goals;
+        for (const size_t to : search.to) {
+            goals.push_back(nodes[to].cell);
+        }
+        const int start = nodes[search.from].cell;
+        std::vector<flat::Seed> seeds;
+        for (const double metres : {1.0, 3.0}) {  // how far a blocked start may be left
+            seeds = flat::seedsFrom(*snapshot, start, metres / resolution);
+            if (!seeds.empty()) {
+                break;
+            }
+        }
+        engine.run(*snapshot, seeds, goals, search.legs);
+    };
+    const size_t workers = std::min<size_t>(searches.size(), static_cast<size_t>(cost_query_threads_));
+    if (searches_.size() < workers) {
+        searches_.resize(workers);
+    }
+    std::atomic<size_t> next{0};
+    const auto work = [&](size_t worker) {
+        for (size_t i = next++; i < searches.size(); i = next++) {
+            run(searches[i], searches_[worker]);
+        }
+    };
+    std::vector<std::future<void>> others;
+    for (size_t worker = 1; worker < workers; worker++) {
+        others.push_back(std::async(std::launch::async, work, worker));
+    }
+    if (workers > 0) {
+        work(0);
+    }
+    for (auto &other : others) {
+        other.get();
+    }
+
+    for (flat::Search &search : searches) {
+        for (size_t i = 0; i < search.to.size(); i++) {
+            const flat::Leg &leg = search.legs[i];
+            setLeg(search.from, search.to[i], leg.cost, leg.length * resolution);
+            res->computed++;
+            if (!reuse_leg_costs_ || nodes[search.from].blocked) {
+                continue;
+            }
+            CachedLeg kept;
+            kept.cost = leg.cost;
+            kept.length = leg.length;
+            kept.path.reserve(leg.cells.size());
+            for (const int cell : leg.cells) {
+                kept.path.push_back({origin[0] + cell % snapshot->nx - 1,
+                                     origin[1] + cell / snapshot->nx % snapshot->ny - 1,
+                                     origin[2] + cell / (snapshot->nx * snapshot->ny) - 1});
+            }
+            legs_.store(LegCache::key(nodes[search.from].lattice, nodes[search.to[i]].lattice), std::move(kept), version);
+        }
+    }
+    legs_.prune(20000, 20);
+
+    res->success = true;
+    RCLCPP_INFO(this->get_logger(), "Path costs for %zu stops%s: %u legs kept, %u found in %zu searches, %.1f ms.", n,
+        req->pairwise ? " (all pairs)" : "", res->reused, res->computed, searches.size(),
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
 }
 
 float Dsp::path_distance(const nav_msgs::msg::Path path)
@@ -1324,7 +1597,13 @@ void Dsp::publishOccupancyGrid()
 int main (int argc, char * argv[])
 {
   rclcpp::init (argc, argv);
-  rclcpp::spin( std::make_shared<dsp::Dsp>() );
+  // Two threads: one for dsp/path_costs (own callback group), one for everything else.
+  auto node = std::make_shared<dsp::Dsp>();
+  rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
+  executor.add_node(node);
+  executor.spin();
+  executor.remove_node(node);
+  node.reset();
   rclcpp::shutdown();
 
 

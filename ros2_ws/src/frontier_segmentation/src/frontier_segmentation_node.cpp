@@ -4,17 +4,16 @@
 #include <cmath>
 #include <cstdint>
 #include <cstddef>
-#include <memory>
-#include <limits>
-#include <iterator>
 #include <functional>
+#include <limits>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
-#include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Dense>
@@ -30,15 +29,17 @@
 #include <rclcpp/rclcpp.hpp>
 #include <geometry_msgs/msg/point.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
-#include <std_msgs/msg/color_rgba.hpp>
-#include <std_msgs/msg/u_int32.hpp>
-#include <std_msgs/msg/string.hpp>
+#include <P7_voxel_grid/floor_grid.hpp>
+#include <P7_voxel_grid/voxel_grid.hpp>
+#include "frontier_segmentation/ground_evidence.hpp"
+#include "frontier_segmentation/msg/batch_request.hpp"
 #include "frontier_segmentation/msg/frontier_array.hpp"
 #include "frontier_segmentation/msg/frontier.hpp"
 #include "ros2top/ros2top.hpp"
 
 namespace
 {
+  // Lattice indices (P7_voxel_grid/voxel_grid.hpp) and the voxel's centre.
   struct Voxel
   {
     int x, y, z;
@@ -105,6 +106,8 @@ namespace
 class FrontierSegmentationNode : public rclcpp::Node
 {
 public:
+  using BatchRequest = frontier_segmentation::msg::BatchRequest;
+
   FrontierSegmentationNode() : Node("frontier_segmentation")
   {
     input_topic_ = declare_parameter<std::string>("octomap_topic", "/octomap_full");
@@ -118,6 +121,9 @@ public:
     max_width_ = declare_parameter<double>("max_width_m", 12.0);
     max_height_ = declare_parameter<double>("max_height_m", 8.0);
     max_extent_ = declare_parameter<double>("max_extent_m", 15.0);
+    // Also split clusters by their shape (the next two parameters). The shape is always published:
+    // viewpoint optimization samples long and irregular frontiers more densely either way.
+    use_shape_splitting_ = declare_parameter<bool>("use_shape_splitting", false);
     max_elongation_ = declare_parameter<double>("max_elongation_ratio", 4.0);
     min_convexity_ = declare_parameter<double>("min_convexity_ratio", 0.45);
     min_range_ = declare_parameter<double>("min_range_m", -1.0);
@@ -144,6 +150,12 @@ public:
     max_frontier_height_ = declare_parameter<double>("max_frontier_height_above_ground", 8.0);
     // Floor [m] where the floor map has no value (take-off level in camera_init).
     default_floor_height_ = declare_parameter<double>("default_floor_height", 0.0);
+    // Holes that grazing rays cut into the floor of the OctoMap are not frontiers where this LiDAR
+    // cloud (in world_frame, the whole LiDAR and not only the camera image) has measured the ground
+    // in ground_min_scans scans; see ground_evidence.hpp. Needs the floor height map. Empty: off.
+    ground_topic_ = declare_parameter<std::string>("ground_evidence_topic", "");
+    ground_max_range_ = declare_parameter<double>("ground_max_range_m", 25.0);
+    ground_evidence_ = frontier_segmentation::GroundEvidence(declare_parameter<int>("ground_min_scans", 3));
     if (!(max_frontier_height_ > 0.0))
       throw std::invalid_argument("max_frontier_height_above_ground must be > 0.");
 
@@ -165,16 +177,25 @@ public:
           std::bind(&FrontierSegmentationNode::floorReceived, this, std::placeholders::_1));
       RCLCPP_INFO(get_logger(), "Frontier voxels capped at %.2f m above the floor (%s).",
                   max_frontier_height_, floor_height_topic_.c_str());
+      if (!ground_topic_.empty())
+      {
+        ground_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+            ground_topic_, rclcpp::SensorDataQoS(),
+            std::bind(&FrontierSegmentationNode::groundCloudReceived, this, std::placeholders::_1));
+        RCLCPP_INFO(get_logger(), "Floor holes are checked against the LiDAR ground returns on %s.", ground_topic_.c_str());
+      }
     }
     if (on_demand_)
     {
-      request_sub_ = create_subscription<std_msgs::msg::UInt32>(
+      request_sub_ = create_subscription<BatchRequest>(
           request_topic, rclcpp::QoS(1).reliable().transient_local(),
-          [this](std_msgs::msg::UInt32::ConstSharedPtr)
+          [this](BatchRequest::ConstSharedPtr request)
           {
-            batch_requested_ = true;
+            pending_request_ = *request;
             runRequestedBatch();
           });
+      request_timer_ = create_wall_timer(std::chrono::milliseconds(50), [this]()
+                                         { runRequestedBatch(); });
     }
     const auto output_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
     frontier_pub_ = create_publisher<frontier_segmentation::msg::FrontierArray>(frontier_topic_, output_qos);
@@ -184,13 +205,13 @@ public:
     nlohmann::json node_info;
     node_info["description"] = "Frontier Segmentation Process";
     node_info["node_type"] = "navigation_processor";
-    
+
     // Pass the rclcpp Node pointer and the node name string
     bool success = ros2top::register_node(this->get_name(), node_info);
 
     if (success) {
         RCLCPP_INFO(get_logger(), "Successfully registered with ros2top!");
-        
+
         // 2. Set up a periodic heartbeat timer (ros2top expects updates to stay active)
         ros2top_timer_ = create_wall_timer(
             std::chrono::seconds(1),
@@ -207,7 +228,10 @@ public:
           if (last_marker_array_)
             marker_pub_->publish(*last_marker_array_);
         });
-    RCLCPP_INFO(get_logger(), "Listening to %s; sensor_model=%s, min/max range=%.2f/%.2f m, positive_z_is_up=%s", input_topic_.c_str(), sensor_model_.c_str(), min_range_, max_range_, positive_z_is_up_ ? "true" : "false");
+#ifndef __OPTIMIZE__
+    RCLCPP_WARN(get_logger(), "Compiled without optimisation; rebuild with -DCMAKE_BUILD_TYPE=Release.");
+#endif
+    RCLCPP_INFO(get_logger(), "Listening to %s; sensor_model=%s, min/max range=%.2f/%.2f m, positive_z_is_up=%s, shape splitting %s", input_topic_.c_str(), sensor_model_.c_str(), min_range_, max_range_, positive_z_is_up_ ? "true" : "false", use_shape_splitting_ ? "on" : "off");
   }
 
   ~FrontierSegmentationNode() override
@@ -235,36 +259,47 @@ private:
     }
   }
 
-  // Floor height map: organized cloud, width = nx, height = ny, index = y * nx + x, cell centres.
   void floorReceived(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
   {
-    if (msg->width < 2 || msg->height < 1)
+    p7_voxel::FloorGrid floor;
+    if (!p7_voxel::fromPointCloud(*msg, floor))
       return;
-    FloorMap floor;
-    floor.nx = static_cast<int>(msg->width);
-    floor.ny = static_cast<int>(msg->height);
-    floor.z.resize(static_cast<size_t>(floor.nx) * floor.ny);
-    sensor_msgs::PointCloud2ConstIterator<float> x(*msg, "x"), y(*msg, "y"), z(*msg, "z");
-    double x_first = 0.0, y_first = 0.0, x_second = 0.0;
-    for (size_t i = 0; i < floor.z.size(); ++i, ++x, ++y, ++z)
-    {
-      if (i == 0)
-      {
-        x_first = *x;
-        y_first = *y;
-      }
-      else if (i == 1)
-      {
-        x_second = *x;
-      }
-      floor.z[i] = *z;
-    }
-    floor.res = x_second - x_first;
-    if (!(floor.res > 1e-6))
-      return;
-    floor.x0 = x_first - 0.5 * floor.res;
-    floor.y0 = y_first - 0.5 * floor.res;
+    if (!floor_ || !floor_->same(floor))
+      terrain_outdated_ = true;
     floor_ = std::move(floor);
+  }
+
+  // Remembers which voxels the LiDAR has hit (cheap: one counter per return).
+  void groundCloudReceived(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
+  {
+    if (msg->header.frame_id != world_frame_)
+    {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
+                           "Ground evidence cloud is in frame '%s', expected '%s'; ignored.",
+                           msg->header.frame_id.c_str(), world_frame_.c_str());
+      return;
+    }
+    Eigen::Vector3d robot;
+    try
+    {
+      const auto tf = tf_buffer_->lookupTransform(world_frame_, robot_frame_, tf2::TimePointZero);
+      robot = Eigen::Vector3d(tf.transform.translation.x, tf.transform.translation.y, tf.transform.translation.z);
+    }
+    catch (const tf2::TransformException &)
+    {
+      return;  // reported when a map is segmented
+    }
+    ground_evidence_.beginScan();
+    const double limit = ground_max_range_ * ground_max_range_;
+    sensor_msgs::PointCloud2ConstIterator<float> x(*msg, "x"), y(*msg, "y"), z(*msg, "z");
+    for (; x != x.end(); ++x, ++y, ++z)
+    {
+      const Eigen::Vector3d p(*x, *y, *z);
+      if (p.allFinite() && (p - robot).squaredNorm() <= limit)
+        ground_evidence_.add(p7_voxel::latticeIndex(p.x(), evidence_resolution_),
+                             p7_voxel::latticeIndex(p.y(), evidence_resolution_),
+                             p7_voxel::latticeIndex(p.z(), evidence_resolution_));
+    }
   }
 
   // True if the voxel centre is more than max_frontier_height_above_ground above the floor.
@@ -274,16 +309,7 @@ private:
       return false;
     double floor = default_floor_height_;
     if (floor_)
-    {
-      const int ix = static_cast<int>(std::floor((voxel.wx - floor_->x0) / floor_->res));
-      const int iy = static_cast<int>(std::floor((voxel.wy - floor_->y0) / floor_->res));
-      if (ix >= 0 && iy >= 0 && ix < floor_->nx && iy < floor_->ny)
-      {
-        const float z = floor_->z[static_cast<size_t>(iy) * floor_->nx + ix];
-        if (std::isfinite(z))
-          floor = z;
-      }
-    }
+      floor_->at(voxel.wx, voxel.wy, floor);
     return voxel.wz - floor > max_frontier_height_;
   }
 
@@ -291,30 +317,33 @@ private:
   {
     if (!on_demand_)
     {
-      segmentMap(msg);
+      segmentMap(msg, nullptr);
       return;
     }
     latest_map_ = msg;
+    latest_map_received_ = now();
     runRequestedBatch();
   }
 
-  // Segments the newest map once per request. A request stays open until a map could be processed.
+  // Answers the open request with the first map received at or after its not_before. Receive times
+  // are compared because the stamps are LiDAR time, which need not be this node's clock. If no new
+  // map arrives for a second, the latest one has to do.
   void runRequestedBatch()
   {
-    if (batch_requested_ && latest_map_ && segmentMap(latest_map_))
-      batch_requested_ = false;
+    if (!pending_request_ || !latest_map_)
+      return;
+    const rclcpp::Time not_before(pending_request_->not_before, get_clock()->get_clock_type());
+    if (latest_map_received_ < not_before && now() < not_before + rclcpp::Duration::from_seconds(1.0))
+      return;
+    const BatchRequest request = *pending_request_;
+    if (segmentMap(latest_map_, &request))
+      pending_request_.reset();
   }
 
   // Returns false if the map could not be processed.
-  bool segmentMap(const octomap_msgs::msg::Octomap::SharedPtr msg)
+  bool segmentMap(const octomap_msgs::msg::Octomap::SharedPtr msg, const BatchRequest *request)
   {
-    std::unique_ptr<octomap::AbstractOcTree> abstract_tree(octomap_msgs::msgToMap(*msg));
-    auto *tree = dynamic_cast<octomap::OcTree *>(abstract_tree.get());
-    if (!tree)
-    {
-      RCLCPP_ERROR(get_logger(), "Input Octomap is not an octomap::OcTree (id=%s)", msg->id.c_str());
-      return false;
-    }
+    const auto started = std::chrono::steady_clock::now();
     if (msg->header.frame_id != world_frame_)
     {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
@@ -323,7 +352,6 @@ private:
       return false;
     }
 
-    const double res = tree->getResolution();
     Eigen::Vector3d robot_origin(0.0, 0.0, 0.0);
     try
     {
@@ -343,97 +371,84 @@ private:
     }
 
     // Expand the OctoMap into a consistent native-resolution voxel snapshot.
-    std::unordered_map<int64_t, Voxel> current_voxels;
-    std::unordered_map<int64_t, bool> current_occupancy;
-    std::unordered_set<int64_t> known_voxels;
-    for (auto it = tree->begin_leafs(tree->getTreeDepth()), end = tree->end_leafs(); it != end; ++it)
+    std::unique_ptr<octomap::AbstractOcTree> abstract_tree(octomap_msgs::msgToMap(*msg));
+    auto *tree = dynamic_cast<octomap::OcTree *>(abstract_tree.get());
+    if (!tree)
     {
-      const bool occupied = it->getOccupancy() >= occupied_threshold_;
-      const octomap::OcTreeKey base = it.getIndexKey();
-      const int cells_per_axis = std::max(1, static_cast<int>(std::llround(it.getSize() / res)));
-      for (int ox = 0; ox < cells_per_axis; ++ox)
-        for (int oy = 0; oy < cells_per_axis; ++oy)
-          for (int oz = 0; oz < cells_per_axis; ++oz)
-          {
-            const int ix = static_cast<int>(base[0]) + ox;
-            const int iy = static_cast<int>(base[1]) + oy;
-            const int iz = static_cast<int>(base[2]) + oz;
-            if (ix < 0 || iy < 0 || iz < 0 ||
-                ix > std::numeric_limits<octomap::key_type>::max() ||
-                iy > std::numeric_limits<octomap::key_type>::max() ||
-                iz > std::numeric_limits<octomap::key_type>::max())
-              continue;
-
-            const octomap::OcTreeKey key(static_cast<octomap::key_type>(ix),
-                                         static_cast<octomap::key_type>(iy),
-                                         static_cast<octomap::key_type>(iz));
-            const auto point = tree->keyToCoord(key);
-            const int64_t packed = key3(ix, iy, iz);
-            current_voxels.emplace(packed, Voxel{ix, iy, iz, point.x(), point.y(), point.z()});
-            current_occupancy.emplace(packed, occupied);
-            known_voxels.insert(packed);
-          }
+      RCLCPP_ERROR(get_logger(), "Input Octomap is not an octomap::OcTree (id=%s)", msg->id.c_str());
+      return false;
     }
+    const double res = tree->getResolution();
+    tree->setOccupancyThres(occupied_threshold_);
+    p7_voxel::VoxelGrid current;
+    if (!p7_voxel::fromOcTree(*tree, current))
+      return false;  // nothing mapped yet
+    std::swap(previous_, grid_);
+    grid_ = std::move(current);
 
     const bool first_map = !have_previous_octomap_;
-    const bool resolution_changed = first_map || std::abs(previous_resolution_ - res) > 1e-9;
-    std::unordered_set<int64_t> changed_keys;
-
+    const bool resolution_changed = first_map || std::abs(previous_.res - res) > 1e-9;
     if (resolution_changed)
     {
-      for (const auto &[key, voxel] : current_voxels)
-        changed_keys.insert(key);
-
+      previous_ = p7_voxel::VoxelGrid();
+      previous_.res = res;
       published_segments_.clear();
       published_segment_recent_.clear();
       published_segment_ids_.clear();
+      ground_ = frontier_segmentation::ColumnMap();
     }
-    else
+    if (std::abs(evidence_resolution_ - res) > 1e-9)
     {
-      for (const auto &[key, occupied] : current_occupancy)
-      {
-        const auto old = previous_occupancy_.find(key);
-        if (old == previous_occupancy_.end() || old->second != occupied)
-          changed_keys.insert(key);
-      }
-
-      for (const auto &[key, occupied] : previous_occupancy_)
-        if (current_occupancy.find(key) == current_occupancy.end())
-          changed_keys.insert(key);
+      RCLCPP_WARN(get_logger(), "Map resolution is %.3f m; ground evidence starts over.", res);
+      evidence_resolution_ = res;
+      ground_evidence_ = frontier_segmentation::GroundEvidence(static_cast<int>(get_parameter("ground_min_scans").as_int()));
+      terrain_outdated_ = true;
     }
-
-    if (changed_keys.empty())
-    {
-      previous_voxels_ = std::move(current_voxels);
-      previous_occupancy_ = std::move(current_occupancy);
-      previous_resolution_ = res;
-      have_previous_octomap_ = true;
-      if (on_demand_)  // the requester still needs an answer
-      {
-        std::fill(published_segment_recent_.begin(), published_segment_recent_.end(), false);
-        publishResults(*msg, res, published_segments_, published_segment_recent_, published_segment_ids_, known_voxels);
-      }
-      return true;
-    }
+    have_previous_octomap_ = true;
 
     // Frontier status depends on the 26-neighbourhood. A changed map voxel
     // therefore dirties itself and its immediate neighbours.
-    std::unordered_set<int64_t> dirty_keys;
-    for (const int64_t changed_key : changed_keys)
+    std::vector<uint8_t> dirty(grid_.voxels.size(), 0);
+    size_t changed_voxels = 0;
+    const auto markDirty = [&](int lx, int ly, int lz)
     {
-      const auto now = current_voxels.find(changed_key);
-      const auto old = previous_voxels_.find(changed_key);
-      const Voxel *center = now != current_voxels.end()
-                                ? &now->second
-                                : (old != previous_voxels_.end() ? &old->second : nullptr);
-      if (!center)
-        continue;
+      ++changed_voxels;
+      const int x = lx - grid_.lat_x, y = ly - grid_.lat_y, z = lz - grid_.lat_z;
+      for (int k = std::max(0, z - 1); k <= std::min(grid_.nz - 1, z + 1); ++k)
+        for (int j = std::max(0, y - 1); j <= std::min(grid_.ny - 1, y + 1); ++j)
+          for (int i = std::max(0, x - 1); i <= std::min(grid_.nx - 1, x + 1); ++i)
+            dirty[grid_.voxel(i, j, k)] = 1;
+    };
+    for (int z = 0; z < grid_.nz; ++z)
+      for (int y = 0; y < grid_.ny; ++y)
+        for (int x = 0; x < grid_.nx; ++x)
+          if (grid_.voxels[grid_.voxel(x, y, z)] != previous_.atLattice(grid_.lat_x + x, grid_.lat_y + y, grid_.lat_z + z))
+            markDirty(grid_.lat_x + x, grid_.lat_y + y, grid_.lat_z + z);
+    for (int z = 0; z < previous_.nz; ++z)
+      for (int y = 0; y < previous_.ny; ++y)
+        for (int x = 0; x < previous_.nx; ++x)
+          if (!grid_.contains(previous_.lat_x + x - grid_.lat_x, previous_.lat_y + y - grid_.lat_y, previous_.lat_z + z - grid_.lat_z) &&
+              previous_.voxels[previous_.voxel(x, y, z)] != p7_voxel::V_UNKNOWN)
+            markDirty(previous_.lat_x + x, previous_.lat_y + y, previous_.lat_z + z);
 
-      for (int dx = -1; dx <= 1; ++dx)
-        for (int dy = -1; dy <= 1; ++dy)
-          for (int dz = -1; dz <= 1; ++dz)
-            dirty_keys.insert(key3(center->x + dx, center->y + dy, center->z + dz));
-    }
+    // New ground evidence changes the status of the voxels at the surface.
+    const frontier_segmentation::ColumnMap old_ground = std::move(ground_);
+    ground_ = measuredGround();
+    for (int y = 0; y < ground_.ny; ++y)
+      for (int x = 0; x < ground_.nx; ++x)
+      {
+        const int now_surface = ground_.value[static_cast<size_t>(y) * ground_.nx + x];
+        const int old_surface = old_ground.at(ground_.lat_x + x, ground_.lat_y + y);
+        if (now_surface == old_surface)
+          continue;
+        for (const int surface : {now_surface, old_surface})
+          if (surface != frontier_segmentation::kNoGround)
+            for (int lz = surface - 1; lz <= surface + 1; ++lz)
+              markDirty(ground_.lat_x + x, ground_.lat_y + y, lz);
+      }
+
+    if (changed_voxels == 0 && !on_demand_)
+      return true;
 
     // `recent` describes a change in frontier membership that should trigger
     // viewpoint work. Clear the event flag for this publication; unchanged
@@ -441,7 +456,6 @@ private:
     published_segment_recent_.resize(published_segments_.size(), false);
     std::fill(published_segment_recent_.begin(), published_segment_recent_.end(), false);
 
-    // Validate only existing frontier voxels in the dirty neighbourhood.
     // Invalid voxels are removed in-place; the remaining cluster keeps its ID.
     size_t removed_frontier_voxels = 0;
     std::vector<Component> retained_segments;
@@ -457,18 +471,12 @@ private:
       retained.reserve(published_segments_[i].size());
       for (const auto &voxel : published_segments_[i])
       {
-        const int64_t key = key3(voxel.x, voxel.y, voxel.z);
-        // The height cap is checked for every voxel: the floor map can change without the OctoMap.
-        if (!aboveFrontierCap(voxel) &&
-            (dirty_keys.find(key) == dirty_keys.end() ||
-             isFrontierVoxel(voxel, *tree, current_occupancy)))
-        {
+        // Checked for every voxel: the floor map (height cap) and the ground evidence can change
+        // without the OctoMap changing.
+        if (isFrontierVoxel(voxel))
           retained.push_back(voxel);
-        }
         else
-        {
           ++removed_frontier_voxels;
-        }
       }
 
       // A frontier that falls below the configured minimum is no longer useful.
@@ -484,52 +492,45 @@ private:
     published_segment_recent_ = std::move(retained_recent);
     published_segment_ids_ = std::move(retained_ids);
 
-    // Rebuild the voxel -> persistent frontier ID index after removals.
-    auto buildOwnerMap = [this]()
+    // Voxel -> persistent frontier ID (-1: none). Published voxels are known free, so they are
+    // always inside the grid.
+    std::vector<int64_t> owner(grid_.voxels.size(), -1);
+    const auto setOwner = [&](const Component &segment, int64_t id)
     {
-      std::unordered_map<int64_t, uint32_t> owners;
-      size_t count = 0;
-      for (const auto &segment : published_segments_)
-        count += segment.size();
-      owners.reserve(count * 2);
-      for (size_t i = 0; i < published_segments_.size(); ++i)
-        for (const auto &voxel : published_segments_[i])
-          owners[key3(voxel.x, voxel.y, voxel.z)] = published_segment_ids_[i];
-      return owners;
+      for (const auto &voxel : segment)
+        owner[grid_.voxel(voxel.x - grid_.lat_x, voxel.y - grid_.lat_y, voxel.z - grid_.lat_z)] = id;
     };
-
-    auto owner_map = buildOwnerMap();
+    for (size_t i = 0; i < published_segments_.size(); ++i)
+      setOwner(published_segments_[i], published_segment_ids_[i]);
 
     // Detect only frontier voxels in the dirty region. Existing frontier
-    // voxels are already represented by owner_map and are not re-segmented.
+    // voxels already have an owner and are not re-segmented.
     std::vector<Voxel> added_frontier_voxels;
-    added_frontier_voxels.reserve(dirty_keys.size());
     size_t out_of_range_candidates = 0;
-    for (const int64_t key : dirty_keys)
-    {
-      const auto voxel_it = current_voxels.find(key);
-      if (voxel_it == current_voxels.end())
-        continue;
+    for (int z = 0; z < grid_.nz; ++z)
+      for (int y = 0; y < grid_.ny; ++y)
+        for (int x = 0; x < grid_.nx; ++x)
+        {
+          const size_t cell = grid_.voxel(x, y, z);
+          if (!dirty[cell] || owner[cell] >= 0)
+            continue;
+          const Voxel voxel{grid_.lat_x + x, grid_.lat_y + y, grid_.lat_z + z,
+                            grid_.centerX(x), grid_.centerY(y), grid_.centerZ(z)};
+          if (!isFrontierVoxel(voxel))
+            continue;
 
-      const Voxel &voxel = voxel_it->second;
-      if (!isFrontierVoxel(voxel, *tree, current_occupancy))
-        continue;
+          const double range =
+              (Eigen::Vector3d(voxel.wx, voxel.wy, voxel.wz) - robot_origin).norm();
+          // On demand, the map covers everything seen since the last batch, possibly far behind the
+          // robot by now. Skipped voxels would never become dirty again.
+          if (range < min_range_ || (!on_demand_ && range > max_range_))
+          {
+            ++out_of_range_candidates;
+            continue;
+          }
 
-      if (owner_map.find(key) != owner_map.end())
-        continue;
-
-      const double range =
-          (Eigen::Vector3d(voxel.wx, voxel.wy, voxel.wz) - robot_origin).norm();
-      // On demand, the map covers everything seen since the last batch, possibly far behind the
-      // robot by now. Skipped voxels would never become dirty again.
-      if (range < min_range_ || (!on_demand_ && range > max_range_))
-      {
-        ++out_of_range_candidates;
-        continue;
-      }
-
-      added_frontier_voxels.push_back(voxel);
-    }
+          added_frontier_voxels.push_back(voxel);
+        }
 
     // Connected components are formed only from genuinely new frontier voxels.
     // Keep even small components here: a small addition may bridge two existing
@@ -547,7 +548,6 @@ private:
 
       // Find all existing clusters adjacent to this new component. A new
       // component touching multiple clusters merges those clusters.
-      owner_map = buildOwnerMap();
       std::unordered_set<uint32_t> adjacent_ids;
       for (const auto &voxel : added_component)
       {
@@ -555,11 +555,12 @@ private:
           for (int dy = -1; dy <= 1; ++dy)
             for (int dz = -1; dz <= 1; ++dz)
             {
-              if (dx == 0 && dy == 0 && dz == 0)
+              const int x = voxel.x + dx - grid_.lat_x, y = voxel.y + dy - grid_.lat_y, z = voxel.z + dz - grid_.lat_z;
+              if ((dx == 0 && dy == 0 && dz == 0) || !grid_.contains(x, y, z))
                 continue;
-              const auto owner = owner_map.find(key3(voxel.x + dx, voxel.y + dy, voxel.z + dz));
-              if (owner != owner_map.end())
-                adjacent_ids.insert(owner->second);
+              const int64_t id = owner[grid_.voxel(x, y, z)];
+              if (id >= 0)
+                adjacent_ids.insert(static_cast<uint32_t>(id));
             }
       }
 
@@ -569,16 +570,17 @@ private:
         // excluded by isFrontierVoxel(); apply normal geometric splitting.
         std::vector<Component> new_segments;
         for (const auto &component : connectedComponents(added_component, res, false)) {
-          if (!hasUnsupportedVoxel(component, known_voxels)) {
+          if (!hasUnsupportedVoxel(component)) {
             continue;
           }
-          splitComponent(component, res, 0, new_segments, known_voxels);
+          splitComponent(component, res, 0, new_segments);
         }
 
         for (auto &segment : new_segments)
         {
           if (segment.size() < static_cast<size_t>(min_frontier_voxels_))
             continue;
+          setOwner(segment, next_frontier_id_);
           published_segments_.push_back(std::move(segment));
           published_segment_recent_.push_back(true);
           published_segment_ids_.push_back(next_frontier_id_++);
@@ -620,6 +622,7 @@ private:
       std::sort(merge_indices.begin(), merge_indices.end(), std::greater<size_t>());
       for (const size_t index : merge_indices)
       {
+        setOwner(published_segments_[index], -1);
         merged_voxels.insert(merged_voxels.end(),
                              published_segments_[index].begin(),
                              published_segments_[index].end());
@@ -637,10 +640,10 @@ private:
       // accumulated during earlier removal-only updates.
       std::vector<Component> merged_outputs;
       for (const auto &connected : connectedComponents(merged_voxels, res, false)) {
-        if (!hasUnsupportedVoxel(connected, known_voxels)) {
+        if (!hasUnsupportedVoxel(connected)) {
           continue;
         }
-        splitComponent(connected, res, 0, merged_outputs, known_voxels);
+        splitComponent(connected, res, 0, merged_outputs);
       }
       if (merged_outputs.empty())
         continue;
@@ -659,86 +662,68 @@ private:
         }
       }
 
+      const size_t output_count = merged_outputs.size();
       for (size_t i = 0; i < merged_outputs.size(); ++i)
       {
         if (merged_outputs[i].size() < static_cast<size_t>(min_frontier_voxels_))
           continue;
-        if (!hasUnsupportedVoxel(merged_outputs[i], known_voxels))
+        if (!hasUnsupportedVoxel(merged_outputs[i]))
           continue;
 
         const uint32_t id = (i == keeper_output) ? keeper_id : next_frontier_id_++;
+        setOwner(merged_outputs[i], id);
         published_segments_.push_back(std::move(merged_outputs[i]));
         published_segment_recent_.push_back(true);
         published_segment_ids_.push_back(id);
         ++created_segments;
       }
 
-      if (merged_outputs.size() > 1)
+      if (output_count > 1)
         ++split_frontier_count;
     }
 
-    previous_voxels_ = std::move(current_voxels);
-    previous_occupancy_ = std::move(current_occupancy);
-    previous_resolution_ = res;
-    have_previous_octomap_ = true;
+    publishResults(*msg, res, request, robot_origin);
 
-    publishResults(*msg, res, published_segments_, published_segment_recent_, published_segment_ids_, known_voxels);
-
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    if (request)
+      RCLCPP_INFO(get_logger(), "Batch %u%s: %zu frontiers, %zu changed voxels, %zu new frontier voxels, %.1f ms.",
+                  request->id, request->prefetch ? " (prefetch)" : "", published_segments_.size(), changed_voxels,
+                  added_frontier_voxels.size(), elapsed_ms);
     if (diagnostics_)
       RCLCPP_INFO(get_logger(),
-                  "Persistent update: %zu changed map voxels, %zu dirty voxels, "
+                  "Persistent update: %zu changed map voxels, "
                   "%zu removed frontier voxels, %zu added frontier voxels, "
                   "%zu out-of-range candidates, %zu created/updated segments, "
                   "%zu merged clusters, %zu split events, %zu total frontiers",
-                  changed_keys.size(), dirty_keys.size(), removed_frontier_voxels,
-                  added_frontier_voxels.size(), out_of_range_candidates,
-                  created_segments, merged_frontier_count, split_frontier_count,
+                  changed_voxels,
+                  removed_frontier_voxels, added_frontier_voxels.size(),
+                  out_of_range_candidates, created_segments,
+                  merged_frontier_count, split_frontier_count,
                   published_segments_.size());
     return true;
   }
 
-
-  bool isFrontierVoxel(const Voxel &voxel, const octomap::OcTree &tree,
-                       const std::unordered_map<int64_t, bool> &occupancy) const
+  // Columns of the current map whose ground is certain (none without evidence or floor map).
+  frontier_segmentation::ColumnMap measuredGround()
   {
-    // Not too far above the floor (height cap).
-    if (aboveFrontierCap(voxel))
-      return false;
+    if (!ground_sub_ || !floor_)
+      return {};
+    if (terrain_outdated_)
+    {
+      const int radius = std::max(1, static_cast<int>(std::lround(2.0 / floor_->res)));
+      terrain_ = frontier_segmentation::terrainLevel(floor_->x0, floor_->y0, floor_->res, floor_->nx, floor_->ny, floor_->z, radius);
+      terrain_outdated_ = false;
+    }
+    if (std::abs(floor_->res - grid_.res) > 1e-6)
+      return {};
+    return frontier_segmentation::solidGround(grid_, ground_evidence_, terrain_);
+  }
 
-    // A frontier voxel must itself be known and free.
-    const int64_t own_key = key3(voxel.x, voxel.y, voxel.z);
-    const auto own = occupancy.find(own_key);
-    if (own == occupancy.end() || own->second)
-      return false;
-
-    // Only unknown neighbours in the same horizontal layer or below count.
-    // This rejects frontiers caused exclusively by unknown space above 
-    // the voxel, while preserving frontiers that can be explored in XY.
-    for (int dx = -1; dx <= 1; ++dx)
-      for (int dy = -1; dy <= 1; ++dy)
-        for (int dz = -1; dz <= 0; ++dz)
-        {
-          if (dx == 0 && dy == 0 && dz == 0)
-            continue;
-
-          const int nx = voxel.x + dx;
-          const int ny = voxel.y + dy;
-          const int nz = voxel.z + dz;
-
-          if (nx < 0 || ny < 0 || nz < 0 ||
-              nx > std::numeric_limits<octomap::key_type>::max() ||
-              ny > std::numeric_limits<octomap::key_type>::max() ||
-              nz > std::numeric_limits<octomap::key_type>::max())
-            return true;
-
-          const octomap::OcTreeKey neighbour(static_cast<octomap::key_type>(nx),
-                                            static_cast<octomap::key_type>(ny),
-                                            static_cast<octomap::key_type>(nz));
-          if (tree.search(neighbour) == nullptr)
-            return true;
-        }
-
-    return false;
+  bool isFrontierVoxel(const Voxel &voxel) const
+  {
+    // Known and free, next to unknown space in the same layer or below (that is not underground),
+    // and not too far above the floor (height cap).
+    return frontier_segmentation::bordersUnknown(grid_, ground_, voxel.x, voxel.y, voxel.z) && !aboveFrontierCap(voxel);
   }
 
   Eigen::Vector3d componentCentroid(const Component &component) const
@@ -800,15 +785,15 @@ private:
     return out;
   }
 
-  bool hasUnsupportedVoxel(const Component &frontier, const std::unordered_set<int64_t> &known_voxels)
+  bool hasUnsupportedVoxel(const Component &frontier) const
   {
+    const int direction = positive_z_is_up_ ? -1 : 1;
     for (const auto &v : frontier)
     {
-      const int direction = positive_z_is_up_ ? -1 : 1;
       bool has_known_voxel_below = false;
       for (int distance = 1; distance <= 3; ++distance)
       {
-        if (known_voxels.find(key3(v.x, v.y, v.z + direction * distance)) != known_voxels.end())
+        if (grid_.atLattice(v.x, v.y, v.z + direction * distance) != p7_voxel::V_UNKNOWN)
         {
           has_known_voxel_below = true;
           break;
@@ -843,7 +828,7 @@ private:
       minz = std::min(minz, v.wz);
       maxz = std::max(maxz, v.wz);
     }
-    cov /= std::max<size_t>(1, c.size());
+    cov /= static_cast<double>(std::max<size_t>(1, c.size()));
     Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(cov);
     Eigen::Vector3d eval = solver.eigenvalues().cwiseMax(0.0);
     Eigen::Vector3d axis = solver.eigenvectors().col(2).normalized();
@@ -862,19 +847,18 @@ private:
     }
     auto hull = convexHull(proj);
     double hull_area = polygonArea(hull);
-    double convexity = (hull_area > res * res) ? std::min(1.0, c.size() * res * res / hull_area) : 1.0;
+    double convexity = (hull_area > res * res) ? std::min(1.0, static_cast<double>(c.size()) * res * res / hull_area) : 1.0;
     return {std::hypot(maxx - minx + res, maxy - miny + res), maxz - minz + res, std::max({maxx - minx + res, maxy - miny + res, maxz - minz + res}), elongation, convexity, axis};
   }
 
-  void splitComponent(const Component &c, double res, int depth,
-                      std::vector<Component> &out,
-                      const std::unordered_set<int64_t> &known_voxels)
+  void splitComponent(const Component &c, double res, int depth, std::vector<Component> &out)
   {
     if (c.empty())
       return;
     const Metrics m = metrics(c, res);
-    bool split = static_cast<int>(c.size()) > max_frontier_voxels_ || m.width > max_width_ || m.height > max_height_ || m.max_extent > max_extent_ || m.elongation > max_elongation_ || m.convexity < min_convexity_;
-    if (!split || c.size() < static_cast<size_t>(2 * min_frontier_voxels_) || depth >= 20)
+    const bool too_big = static_cast<int>(c.size()) > max_frontier_voxels_ || m.width > max_width_ || m.height > max_height_ || m.max_extent > max_extent_;
+    const bool bad_shape = use_shape_splitting_ && (m.elongation > max_elongation_ || m.convexity < min_convexity_);
+    if ((!too_big && !bad_shape) || c.size() < static_cast<size_t>(2 * min_frontier_voxels_) || depth >= 20)
     {
       if (static_cast<int>(c.size()) >= min_frontier_voxels_)
         out.push_back(c);
@@ -907,36 +891,48 @@ private:
     {
       const auto connected_parts = connectedComponents(*part, res);
       for (const auto &connected_part : connected_parts) {
-        if (!hasUnsupportedVoxel(connected_part, known_voxels)) {
+        if (!hasUnsupportedVoxel(connected_part)) {
           continue;
         }
-        splitComponent(connected_part, res, depth + 1, out, known_voxels);
+        splitComponent(connected_part, res, depth + 1, out);
       }
     }
   }
 
-  void publishResults(const octomap_msgs::msg::Octomap &map, double res, const std::vector<Component> &segments, const std::vector<bool> &segment_recent, const std::vector<uint32_t> &segment_ids, const std::unordered_set<int64_t> &known_voxels)
+  void publishResults(const octomap_msgs::msg::Octomap &map, double res, const BatchRequest *request, const Eigen::Vector3d &robot_origin)
   {
     frontier_segmentation::msg::FrontierArray arr;
     arr.header = map.header;
     arr.resolution = static_cast<float>(res);
+    if (request)
+    {
+      arr.batch_id = request->id;
+      arr.prefetch = request->prefetch;
+      arr.origin = request->origin;
+    }
+    else
+    {
+      arr.origin.x = robot_origin.x();
+      arr.origin.y = robot_origin.y();
+      arr.origin.z = robot_origin.z();
+    }
     visualization_msgs::msg::MarkerArray ma;
     visualization_msgs::msg::Marker clear;
     clear.header = map.header;
     clear.action = visualization_msgs::msg::Marker::DELETEALL;
     ma.markers.push_back(clear);
-    // uint32_t id = 0;
-    size_t segment_index = 0;
-    for (const auto &c : segments)
+    for (size_t segment_index = 0; segment_index < published_segments_.size(); ++segment_index)
     {
-      const bool recent = segment_recent.at(segment_index++);
-      const uint32_t id = segment_ids.at(segment_index - 1);
+      const Component &c = published_segments_[segment_index];
+      const bool recent = published_segment_recent_.at(segment_index);
+      const uint32_t id = published_segment_ids_.at(segment_index);
       if (c.size() < static_cast<size_t>(min_frontier_voxels_))
         continue;
       frontier_segmentation::msg::Frontier f;
       f.id = id;
       f.recent = recent;
       double sx = 0, sy = 0, sz = 0, minx = 1e9, miny = 1e9, minz = 1e9, maxx = -1e9, maxy = -1e9, maxz = -1e9;
+      f.voxels.reserve(c.size());
       for (const auto &v : c)
       {
         geometry_msgs::msg::Point p;
@@ -954,9 +950,10 @@ private:
         maxy = std::max(maxy, v.wy);
         maxz = std::max(maxz, v.wz);
       }
-      f.centroid.x = sx / c.size();
-      f.centroid.y = sy / c.size();
-      f.centroid.z = sz / c.size();
+      const double count = static_cast<double>(c.size());
+      f.centroid.x = sx / count;
+      f.centroid.y = sy / count;
+      f.centroid.z = sz / count;
       f.min_bound.x = minx - res / 2;
       f.min_bound.y = miny - res / 2;
       f.min_bound.z = minz - res / 2;
@@ -964,12 +961,11 @@ private:
       f.max_bound.y = maxy + res / 2;
       f.max_bound.z = maxz + res / 2;
       const Metrics m = metrics(c, res);
-      f.surface_area_proxy = static_cast<float>(c.size() * res * res);
-      f.width = m.width;
-      f.height = m.height;
-      f.elongation_ratio = m.elongation;
-      f.convexity_ratio = m.convexity;
-      arr.frontiers.push_back(f);
+      f.surface_area_proxy = static_cast<float>(count * res * res);
+      f.width = static_cast<float>(m.width);
+      f.height = static_cast<float>(m.height);
+      f.elongation_ratio = static_cast<float>(m.elongation);
+      f.convexity_ratio = static_cast<float>(m.convexity);
 
       visualization_msgs::msg::Marker marker;
       marker.header = map.header;
@@ -982,11 +978,11 @@ private:
       marker.scale.y = res;
       marker.scale.z = res;
       const double color_position = static_cast<double>((id % 16) + 2) / 18.0;
-      const double intensity = 1.0 - color_position;
+      const float intensity = static_cast<float>(1.0 - color_position);
       marker.color.r = intensity;
       marker.color.g = intensity;
       marker.color.b = intensity;
-      marker.color.a = 1.0;
+      marker.color.a = 1.0f;
       if (diagnostics_)
       {
         RCLCPP_INFO(get_logger(),
@@ -994,26 +990,18 @@ private:
                     id, f.centroid.x, f.centroid.y, f.centroid.z,
                     marker.color.r, marker.color.g, marker.color.b);
         const int direction = positive_z_is_up_ ? -1 : 1;
+        const auto known = [&](const Voxel &v, int distance)
+        { return grid_.atLattice(v.x, v.y, v.z + direction * distance) != p7_voxel::V_UNKNOWN ? "true" : "false"; };
         for (const auto &v : c)
         {
           RCLCPP_INFO(get_logger(),
                       "  voxel grid=(%d, %d, %d), world=(%.3f, %.3f, %.3f), check=(%s, %s, %s)",
-                      v.x, v.y, v.z, v.wx, v.wy, v.wz,
-                      known_voxels.find(key3(v.x, v.y, v.z + direction * 1)) != known_voxels.end() ? "true" : "false",
-                      known_voxels.find(key3(v.x, v.y, v.z + direction * 2)) != known_voxels.end() ? "true" : "false",
-                      known_voxels.find(key3(v.x, v.y, v.z + direction * 3)) != known_voxels.end() ? "true" : "false");
+                      v.x, v.y, v.z, v.wx, v.wy, v.wz, known(v, 1), known(v, 2), known(v, 3));
         }
       }
-      for (const auto &v : c)
-      {
-        geometry_msgs::msg::Point p;
-        p.x = v.wx;
-        p.y = v.wy;
-        p.z = v.wz;
-        marker.points.push_back(p);
-      }
-      ma.markers.push_back(marker);
-      // ++id;
+      marker.points = f.voxels;
+      ma.markers.push_back(std::move(marker));
+      arr.frontiers.push_back(std::move(f));
     }
     frontier_pub_->publish(arr);
     marker_pub_->publish(ma);
@@ -1024,15 +1012,16 @@ private:
   double occupied_threshold_, max_width_, max_height_, max_extent_, max_elongation_, min_convexity_;
   double min_range_, max_range_, camera_hfov_, camera_vfov_, lidar_hfov_, lidar_vfov_, lidar_axis_pitch_, design_range_;
   int min_frontier_voxels_, max_frontier_voxels_;
-  bool use_fov_extent_limits_, positive_z_is_up_, diagnostics_;
+  bool use_shape_splitting_, use_fov_extent_limits_, positive_z_is_up_, diagnostics_;
   bool on_demand_ = false;
-  bool batch_requested_ = false;
+  std::optional<BatchRequest> pending_request_;
   octomap_msgs::msg::Octomap::SharedPtr latest_map_;
-  rclcpp::Subscription<std_msgs::msg::UInt32>::SharedPtr request_sub_;
+  rclcpp::Time latest_map_received_{0, 0, RCL_ROS_TIME};
+  rclcpp::Subscription<BatchRequest>::SharedPtr request_sub_;
+  rclcpp::TimerBase::SharedPtr request_timer_;
   bool have_previous_octomap_ = false;
-  double previous_resolution_ = 0.0;
-  std::unordered_map<int64_t, Voxel> previous_voxels_;
-  std::unordered_map<int64_t, bool> previous_occupancy_;
+  // The map being segmented and the one before it.
+  p7_voxel::VoxelGrid grid_, previous_;
   std::vector<Component> published_segments_;
   std::vector<bool> published_segment_recent_;
   std::vector<uint32_t> published_segment_ids_;
@@ -1041,23 +1030,23 @@ private:
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   rclcpp::Subscription<octomap_msgs::msg::Octomap>::SharedPtr sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr floor_sub_;
-  struct FloorMap
-  {
-    double x0{0.0}, y0{0.0}, res{0.0};
-    int nx{0}, ny{0};
-    std::vector<float> z;
-  };
-  std::optional<FloorMap> floor_;
+  rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr ground_sub_;
+  std::optional<p7_voxel::FloorGrid> floor_;
   std::string floor_height_topic_;
   double max_frontier_height_{8.0};
   double default_floor_height_{0.0};
+  // Ground measured by the LiDAR (see ground_evidence.hpp).
+  std::string ground_topic_;
+  double ground_max_range_{25.0};
+  double evidence_resolution_{0.5};
+  frontier_segmentation::GroundEvidence ground_evidence_;
+  frontier_segmentation::ColumnMap terrain_, ground_;
+  bool terrain_outdated_{true};
   rclcpp::Publisher<frontier_segmentation::msg::FrontierArray>::SharedPtr frontier_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
   rclcpp::TimerBase::SharedPtr marker_republish_timer_;
   std::optional<visualization_msgs::msg::MarkerArray> last_marker_array_;
   rclcpp::TimerBase::SharedPtr ros2top_timer_;
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr registration_pub_;
-  rclcpp::TimerBase::SharedPtr registration_timer_;
 };
 
 int main(int argc, char **argv)

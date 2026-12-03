@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.5)
 project(dsp_interfaces)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 if(NOT CMAKE_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD 14)
 endif()
@@ -20,6 +24,7 @@ find_package(nav_msgs REQUIRED)
 ## Generate added messages and services with any dependencies listed here
 rosidl_generate_interfaces(${PROJECT_NAME} 
   "srv/PathCost.srv"
+  "srv/PathCosts.srv"
   "srv/SetGoal.srv"
   DEPENDENCIES
   geometry_msgs

@@ -1,8 +1,11 @@
+# Only for running the node on its own (launch/frontier_viewpoint_selection.launch.py). The stack
+# uses P7_launch/config/basic.yaml and advanced.yaml, where every parameter is explained.
 frontier_viewpoint_selection_node:
   ros__parameters:
     optimized_topic: /frontier_viewpoints
     odometry_topic: /Odometry
-    dsp_cost_service: /dsp/path_cost
+    batch_request_topic: /frontier_navigation/batch_request
+    dsp_costs_service: /dsp/path_costs
     planning_failure_service: /dsp/planning_failure
     finish_service: /frontier_viewpoint_selection/finish
     dsp_set_goal_service: /dsp/set_goal
@@ -15,16 +18,10 @@ frontier_viewpoint_selection_node:
     goal_command_retry_seconds: 0.5
     goal_command_timeout_seconds: 2.0
 
-    # The DSP-verified viewpoint visit order is logged when a goal is selected.
-    # Ranking is done here, not in the optimizer: the optimizer's score stays unchanged.
+    # Reward of a viewpoint: information_weight * optimizer score + Gaussian bonus
+    # gaussian_weight * exp(-0.5 * ((dx^2+dy^2)/sigma_xy^2 + dz^2/sigma_z^2)).
+    # Mean: viewpoint_mean (of the viewpoints), robot (current position) or fixed.
     information_weight: 1.0
-    path_cost_weight: 0.03
-    path_distance_weight: 0.8
-
-    # Add a spatial Gaussian bonus to each viewpoint's original information score.
-    # Gaussian bonus = gaussian_weight * exp(-0.5 * ((dx^2+dy^2)/sigma_xy^2 + dz^2/sigma_z^2)).
-    # viewpoint_mean = arithmetic mean of currently eligible viewpoint positions.
-    # robot = robot's current position. fixed = specified fixed coordinates.
     gaussian_mean_mode: viewpoint_mean
     gaussian_weight: 15.0
     gaussian_sigma_xy: 8.0
@@ -33,52 +30,25 @@ frontier_viewpoint_selection_node:
     gaussian_fixed_mean_y: 0.0
     gaussian_fixed_mean_z: 0.0
 
-    # Bounded directed-route search uses DSP costs BETWEEN every pair in the
-    # pairwise shortlist. Leg k (reward minus its path cost) is discounted by factor^k;
-    # only the first leg of the best route is flown, then everything is recomputed.
-    # Explicitly consider nearby / straight-line-corridor intermediate stops.
+    # Route search. A leg costs path_distance_weight * length + path_cost_weight * DSP grid cost;
+    # leg k (reward minus its cost) is discounted by factor^k. Only the first stop is flown.
+    path_cost_weight: 0.03
+    path_distance_weight: 0.8
     route_visit_discount: 0.95
-    route_nearby_candidate_reserve: 2
-    route_corridor_candidate_reserve: 2
-    route_corridor_width_m: 3.0
-    # After minimum_cost_coverage robot-to-viewpoint costs, the goal is committed once every
-    # pairwise DSP cost among the first pairwise_cost_candidates viewpoints is known or has
-    # failed (n*(n-1) edges, 56 for 8), or after this many seconds, whichever comes first.
-    route_initial_pairwise_wait_seconds: 10.0
-
-    max_rank_candidates: 8
-    pairwise_cost_candidates: 8
-    minimum_cost_coverage: 3
-    ranking_period_seconds: 3.0
-    # Must outlast the pairwise wait, or robot-to-viewpoint costs expire before the commit.
-    path_cost_cache_ttl_seconds: 20.0
-    pairwise_cost_cache_ttl_seconds: 90.0
-    failed_path_retry_seconds: 10.0
+    max_rank_candidates: 10
     dsp_service_timeout_seconds: 4.0
-    # Minimum gap between PathCost requests (one in flight at a time; the next is sent as soon
-    # as the previous answer arrives).
-    dsp_request_interval_seconds: 0.05
-    cost_origin_requery_distance: 1.5
-    cost_key_quantization: 0.5
 
-    # DSP sends failures by calling the service server at /dsp/planning_failure.
-    # An active navigation goal enters REPLAN upon an acknowledged notification.
-
-
-    navigation_no_progress_timeout_seconds: 50.0
-    navigation_progress_increment: 0.5
-    navigation_yaw_progress_deg: 5.0   # turning this much at the goal counts as progress
     # A goal is kept until this pose is held, or DSP fails, or there is no progress.
     arrival_position_tolerance: 0.5
     arrival_yaw_tolerance_deg: 10.0
-    arrival_hold_seconds: 0.5
+    arrival_hold_seconds: 0.2
+    observation_settle_seconds: 0.3
+    prefetch_distance_m: 3.0
+    navigation_no_progress_timeout_seconds: 50.0
+    navigation_progress_increment: 0.5
+    navigation_yaw_progress_deg: 5.0   # turning this much at the goal counts as progress
 
-    # After the dwell below, one full frontier/viewpoint batch is requested. Nothing is
-    # computed while navigating. All durations are in ROS time (/clock in simulation).
-    batch_request_topic: /frontier_navigation/batch_request
     batch_timeout_seconds: 60.0
     batch_retry_seconds: 3.0      # pause before a new batch if no goal could be selected
     selection_timeout_seconds: 20.0
-    observation_settle_seconds: 2.0
     visited_frontier_cooldown_seconds: 30.0
-    enable_diagnostics: true

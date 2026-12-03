@@ -9,15 +9,16 @@
 #   * Lengths in metres, angles in degrees, times in seconds (ROS time: /clock in simulation).
 #   * Values set from flight_height (basic.yaml) are filled in by the launch and must NOT be set
 #     here: DSP optimal_voxel_height / floor_height_topic / min_ / max_height_above_ground,
-#     optimizer floor_height_topic / min_ / max_ / preferred_height_above_ground /
-#     altitude_reference_z, segmentation floor_height_topic / max_frontier_height_above_ground,
+#     viewpoint optimization floor_height_topic / min_ / max_ / preferred_height_above_ground /
+#     altitude_reference_z / max_volume_height_above_ground / obstacle_clearance (= DSP
+#     obstacle_padding), segmentation floor_height_topic / max_frontier_height_above_ground,
 #     ego-planner grid_map/map_size_z, goal_converter_dsp goal_height.
 #   * Not in here (hardware / sensor specific, kept with their packages): FAST-LIO, the PX4
 #     bridges, octomap_server settings (mapping.launch.py), camera / LiDAR drivers.
 #   * P7_launch is not symlink-installed: rebuild it after editing.
 #
 # Sections:  flight_height | floor_height_map | frontier_segmentation |
-#            frontier_viewpoint_optimizer | frontier_viewpoint_selection | dsp | ego_planner |
+#            frontier_viewpoint_optimization | frontier_viewpoint_selection | dsp | ego_planner |
 #            traj_server | human_detection
 # =================================================================================================
 
@@ -54,7 +55,7 @@ floor_height_map:
 # Frontier segmentation (frontier_segmentation_node)
 # A frontier voxel is a known-free voxel with an unknown neighbour at the same height or below.
 # New voxels form 26-connected clusters; clusters are split along their main axis while they are
-# too big / long / concave. A cluster is only kept if at least one voxel has nothing known in the
+# too big. A cluster is only kept if at least one voxel has nothing known in the
 # 1.5 m below it (hard-coded "support" rule).
 # -------------------------------------------------------------------------------------------------
 frontier_segmentation:
@@ -70,8 +71,7 @@ frontier_segmentation:
   # true, max_range_m below is ignored (frontiers anywhere in the map are kept).
   on_demand: true
 
-  # --- Cluster splitting (see basic.yaml for min_frontier_voxels, max_elongation_ratio,
-  #     max_width_m) ---
+  # --- Cluster splitting (see basic.yaml for min_frontier_voxels, max_width_m) ---
   # Split when a cluster has more voxels than this (1200 ~ 300 m^2; rarely reached first).
   max_frontier_voxels: 1200
   # Split when the vertical extent (+1 voxel) exceeds this.
@@ -79,9 +79,24 @@ frontier_segmentation:
   # Split when any axis-aligned extent exceeds this. Redundant while it is above max_width_m
   # and max_height_m.
   max_extent_m: 15.0
+  # The next two only apply with the launch argument shape_splitting:=true.
+  # Split when the length/width ratio exceeds this. Lower: more, shorter goals.
+  max_elongation_ratio: 4.0
   # Split when area / convex-hull area is below this. Catches L- and U-shaped clusters whose
   # centre lies in free space. Higher: more, more convex pieces.
   min_convexity_ratio: 0.45
+
+  # --- Floor holes. Rays that graze the ground clear floor voxels of the OctoMap, most of all where
+  #     the ground lies low inside its voxel. Such a hole is not a frontier if the LiDAR (the whole
+  #     cloud, not only the camera image) has measured the ground there and no ray ever got
+  #     underneath; real openings and floor the camera has not seen remain frontiers. ---
+  # Cloud in world_frame (FAST-LIO's downsampled cloud is fine). Empty: off (every hole in the map
+  # can become a frontier).
+  ground_evidence_topic: /cloud_registered
+  # A voxel counts as measured ground after returns in this many scans.
+  ground_min_scans: 3
+  # Returns farther from the drone than this are not used.
+  ground_max_range_m: 25.0
 
   # --- Range gates for NEW frontier voxels (measured from robot_frame) ---
   # Below one voxel (0.5 m) this has practically no effect.
@@ -111,36 +126,37 @@ frontier_segmentation:
 
 
 # -------------------------------------------------------------------------------------------------
-# Frontier viewpoint optimizer (frontier_viewpoint_optimizer_node)
-# Per frontier: candidate cells around it (grid, shells, altitude layers, inside the height
-# band) are ranked by a cheap score, then the best reachable ones are scored at several yaws
-# with ray casting, and the winner is refined. Score formula: see basic.yaml.
+# Frontier viewpoint optimization (frontier_viewpoint_optimization_node)
+# Per frontier: candidate positions around it (grid, shells, altitude layers) that the drone can
+# actually get to - connected to it through known free space inside the height band and outside
+# DSP's obstacle padding - are ranked by an upper bound on what a camera there could see, ray-cast
+# best first until no better one is possible, and the winner is refined. Frontiers for which nothing
+# changed since an earlier batch keep their viewpoint. Score formula: see basic.yaml.
 # -------------------------------------------------------------------------------------------------
-frontier_viewpoint_optimizer:
+frontier_viewpoint_optimization:
   # --- Interfaces. All inputs must be in the same frame. ---
   frontier_topic: /frontier_segments
   octomap_topic: /octomap_binary_filtered
-  odometry_topic: /Odometry_base_link
   optimized_topic: /frontier_viewpoints
   fov_marker_topic: /frontier_viewpoints/fov_markers
   # Must equal the OctoMap resolution; maps with another resolution are rejected.
   planning_voxel_size: 0.5
-  # Solve once per frontier batch (true). false = continuous mode with caching (the caching
-  # parameters at the end only matter then).
-  on_demand: true
 
-  # --- Camera model (forward RGB camera, assumed level). A frontier dz metres above / below
-  #     is only visible from >= 1.77 * dz away horizontally with +-29.5 deg. ---
+  # --- Camera model (forward RGB camera, assumed level), the same image that filters the cloud of
+  #     the coverage OctoMap. A frontier dz metres above / below is only visible from
+  #     >= 1.77 * dz away horizontally with +-29.5 deg. ---
+  # Image size and calibration. Until it arrives (or if empty) the three FOV values are used.
+  camera_info_topic: /UAV/rgbd_camera/color/camera_info
   horizontal_fov_deg: 90.5
   vertical_fov_min_deg: -29.5
   vertical_fov_max_deg: 29.5
   min_range: 0.3
-  # Camera position relative to base_link (rotated with yaw).
-  sensor_offset_x: 0.13
+  # Camera position relative to base_link (rotated with yaw); camera_joint in the URDF.
+  sensor_offset_x: 0.128
   sensor_offset_y: 0.0
-  sensor_offset_z: 0.0
+  sensor_offset_z: 0.015
 
-  # --- Candidate generation (numbers scale with the frontier's size) ---
+  # --- Candidate generation (numbers scale with the frontier's size, elongation, convexity) ---
   # Horizontal distance of the innermost candidate shell outside the frontier's bounding box.
   candidate_minimum_offset: 0.5
   # Cap on the shell distance (rarely reached).
@@ -151,44 +167,28 @@ frontier_viewpoint_optimizer:
   candidate_vertical_spacing: 1.0
   # Distance between candidate shells.
   candidate_shell_step: 0.75
-  # Candidates kept after ranking, per frontier (every frontier gets >= ~51 with 32).
-  candidate_minimum_count: 32
-  # Upper cap; not reached with candidate_minimum_count 32 (max ~154).
-  candidate_maximum_count: 160
-  # Raw candidate pool limit (shell candidates are added last and dropped first).
+  # Limit on the reachable candidates per frontier (shell candidates are added last).
   candidate_maximum_pool: 3000
 
-  # --- Evaluation depth = main compute cost:
-  #     reachable_evaluation_limit x yaw_samples x frontier_visibility_samples rays ---
-  # Frontier voxels sampled for the visibility score. Lower: coarser, noisier score.
-  frontier_visibility_samples: 48
-  # Yaw angles tried per candidate (45 deg apart with 8; refinement adds +-15 deg).
-  yaw_samples: 8
-  # Reachable candidates fully evaluated, best cheap score first. The cheap ranking ignores
-  # occlusion: if all of these are blocked from view, the frontier gets no viewpoint.
-  reachable_evaluation_limit: 20
-
-  # --- Reachability: 6-connected search through known free cells inside the height band
-  #     (reachability_max_distance is in basic.yaml) ---
-  reachability_max_nodes: 120000
-  reachability_max_build_ms: 1500
-  # Frontiers solved in parallel. Each worker builds its own reachability search.
+  # --- Compute ---
+  # Candidates ray-cast per frontier at most, best upper bound first. Every frontier voxel is tested
+  # (no sampling); the search normally ends earlier because no better candidate is possible.
+  maximum_evaluations: 400
+  # Frontiers solved in parallel. All workers share one map and one connectivity.
   optimization_worker_count: 2
+  # Keep the viewpoints of frontiers for which nothing changed (voxels, map and floor around them,
+  # connectivity). false: solve every frontier in every batch.
+  reuse_unchanged_results: true
 
   # --- Score details (main weights in basic.yaml) ---
-  # The unknown volume counts at most this many metres of depth on average (caps volume at
-  # depth_cap * visible area).
-  volume_score_depth_cap_m: 2.0
-  # Per-ray cap on the unknown depth behind a frontier sample.
-  volume_unknown_depth_cap: 6.0
-  # Step of the ray march behind the frontier (should match the voxel size).
-  volume_ray_step: 0.5
+  # A line of sight counts at most this much unknown space behind the frontier [m].
+  volume_unknown_depth_cap: 3.0
   # Quadratic extra penalty above average_height + altitude_excess_scale. No effect while
   # max_height - average_height <= altitude_excess_scale (5 - 3 = 2 now).
   altitude_excess_scale: 2.0
   excessive_altitude_penalty_weight: 1.2
 
-  # --- Refinement of the winning candidate (adds ~56 % compute, moves it < 0.25 m, +-15 deg) ---
+  # --- Refinement of the winning candidate (moves it < 0.25 m inside its voxel, +-15 deg) ---
   enable_candidate_refining: true
   refinement_iterations: 2
   # Swept box half-size that must stay in known free space while moving.
@@ -199,21 +199,16 @@ frontier_viewpoint_optimizer:
   # First yaw step (halved each iteration).
   refinement_yaw_step_deg: 10.0
 
-  # --- Caching (continuous mode only, i.e. on_demand: false) ---
-  geometry_change_tolerance: 0.65
-  cached_visibility_min_fraction: 0.10
-
   # --- Visualisation / logging ---
   draw_fov_markers: true
   fov_marker_alpha: 0.45
-  fov_azimuth_segments: 20
   enable_diagnostics: true
 
 
 # -------------------------------------------------------------------------------------------------
 # Frontier viewpoint selection (frontier_viewpoint_selection_node)
 # States: WAITING (until start service) -> COMPUTE (batch request) -> SELECT_GOAL (DSP costs,
-# route search) -> NAVIGATING (commit until reached) -> GOAL_REACHED (settle) -> COMPUTE ...
+# route search) -> NAVIGATING (commit until reached) -> GOAL_REACHED -> COMPUTE ...
 # REPLAN on DSP failure / no progress. FINISHED only via the finish service (YOLO or GUI).
 # -------------------------------------------------------------------------------------------------
 frontier_viewpoint_selection:
@@ -221,7 +216,8 @@ frontier_viewpoint_selection:
   optimized_topic: /frontier_viewpoints
   odometry_topic: /Odometry_base_link
   batch_request_topic: /frontier_navigation/batch_request
-  dsp_cost_service: /dsp/path_cost
+  # Path costs from the drone to all viewpoints, then between the shortlisted ones.
+  dsp_costs_service: /dsp/path_costs
   dsp_set_goal_service: /dsp/set_goal
   # Served by this node: DSP reports planning failures here (-> REPLAN).
   planning_failure_service: /dsp/planning_failure
@@ -232,7 +228,7 @@ frontier_viewpoint_selection:
 
   # --- Reward details (main weights in basic.yaml) ---
   # Weight on DSP's grid cost (unitless; per metre usually much smaller than the distance term,
-  # except through high-cost cells such as unknown or off-height space).
+  # except through high-cost cells such as off-height space).
   path_cost_weight: 0.03
   # Vertical width of the Gaussian bonus. 0 disables the vertical term.
   gaussian_sigma_z: 0.0
@@ -242,39 +238,21 @@ frontier_viewpoint_selection:
   gaussian_fixed_mean_z: 0.0
 
   # --- Shortlist and route search ---
-  # Shortlist size (max 12; the route search is exponential in it). With more viewpoints than
-  # this: top-ranked first, then reserved "on the way" and "nearby" slots.
-  max_rank_candidates: 8
-  route_nearby_candidate_reserve: 2
-  route_corridor_candidate_reserve: 2
-  # Max sideways distance from the drone -> best-viewpoint line for "on the way" slots.
-  route_corridor_width_m: 3.0
+  # Shortlist size (max 12; the route search is exponential in it). Half of it are the best single
+  # stops including the way there; the rest are worth most in combination with those: on the way to
+  # one, or as the next stop after one. DSP costs are known between all of them.
+  max_rank_candidates: 10
   # Leg k of a route (reward minus its path cost) is weighted by discount^k. Lower: the first
   # goal's own value dominates.
   route_visit_discount: 0.95
-  # Drone-to-viewpoint costs needed (known or failed) before a goal can be committed.
-  minimum_cost_coverage: 3
-
-  # --- DSP cost queries (one in flight at a time) ---
-  # Minimum gap between requests; the next one is sent as soon as the previous answer arrives.
-  dsp_request_interval_seconds: 0.05
+  # Without an answer from DSP within this time: leg costs are asked again, and without the costs
+  # between viewpoints the best single stop is chosen.
   dsp_service_timeout_seconds: 4.0
-  # A failed edge is not asked again for this long.
-  failed_path_retry_seconds: 10.0
-  # Cache lifetimes. Costs are cleared on every batch and commit anyway; the drone-to-viewpoint
-  # one must outlast route_initial_pairwise_wait_seconds.
-  path_cost_cache_ttl_seconds: 20.0
-  pairwise_cost_cache_ttl_seconds: 90.0
-  # Costs are re-requested if the drone drifts this far while selecting.
-  cost_origin_requery_distance: 1.5
-  # Cost cache key grid (endpoints in the same cell share a cost).
-  cost_key_quantization: 0.5
-  # Only paces the diagnostics log; does NOT control selection.
-  ranking_period_seconds: 3.0
 
   # --- Navigation / arrival (main ones in basic.yaml) ---
-  # Arrival must be held continuously this long (rejects fly-throughs).
-  arrival_hold_seconds: 0.5
+  # Arrival must be held continuously this long (rejects fly-throughs). Runs at the same time as
+  # observation_settle_seconds.
+  arrival_hold_seconds: 0.2
   # Progress = the closest distance so far improves by this much...
   navigation_progress_increment: 0.5
   # ... or, within arrival_position_tolerance, the yaw error improves by this much.
@@ -291,9 +269,6 @@ frontier_viewpoint_selection:
   batch_retry_seconds: 3.0
   # Give up selecting (new batch) if no goal is committed within this time.
   selection_timeout_seconds: 20.0
-
-  enable_diagnostics: true
-
 
 # -------------------------------------------------------------------------------------------------
 # DSP (global planner; main values in basic.yaml)
@@ -324,6 +299,10 @@ dsp:
   # inside the margin is a cheap incremental update. Larger: fewer rebuilds, slower rebuilds.
   grid_margin_xy_m: 5.0
   grid_margin_z_m: 3.0
+  # dsp/path_costs: searches run in parallel on this many threads.
+  cost_query_threads: 4
+  # Keep path costs between viewpoints while map changes since then cannot have changed them.
+  reuse_leg_costs: true
   # Sampling step of the smoothed path.
   spline_step: 0.1
   # 2D mode only (use_3d: false): occupancy grid thresholds.

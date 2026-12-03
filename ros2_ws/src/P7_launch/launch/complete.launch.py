@@ -33,6 +33,11 @@ def generate_launch_description():
         default_value='true',
         description='Run YOLO human detection (finishes exploration after min_detections consecutive hits).',
     )
+    shape_splitting_argument = DeclareLaunchArgument(
+        'shape_splitting',
+        default_value='false',
+        description='Also split frontiers by elongation and convexity (limits in advanced.yaml).',
+    )
     set_use_sim_time = SetParameter(name='use_sim_time', value=LaunchConfiguration('use_sim_time'))
 
     # Tuning parameters of the planning nodes: config/basic.yaml + config/advanced.yaml.
@@ -90,9 +95,15 @@ def generate_launch_description():
         parameters=[config.params('dsp')],
     )
     px4_controller = include('P7_px4_fastlio_bridge', 'px4_fastlio_bridge.launch.py', launch_arguments=sim_time)
-    # Frontier exploration: segmentation, viewpoint optimizer, viewpoint selection (and its RViz).
+    # Frontier exploration: segmentation, viewpoint optimization, viewpoint selection (and its RViz).
     # Selection idles until: ros2 service call /frontier_viewpoint_selection/start std_srvs/srv/Trigger
-    frontier_navigation = include('P7_launch', 'frontier_navigation.launch.py', launch_arguments=sim_time)
+    frontier_navigation = include(
+        'P7_launch', 'frontier_navigation.launch.py',
+        launch_arguments={
+            'use_sim_time': LaunchConfiguration('use_sim_time'),
+            'shape_splitting': LaunchConfiguration('shape_splitting'),
+        }.items(),
+    )
 
     # 2D floor height map (/floor_height_map) from DSP's OctoMap, with DSP's floor method.
     floor_height_map = Node(
@@ -137,6 +148,7 @@ def generate_launch_description():
     return LaunchDescription([
         use_sim_time_argument,
         human_detection_argument,
+        shape_splitting_argument,
         set_use_sim_time,
         mapping,
         floor_height_map,

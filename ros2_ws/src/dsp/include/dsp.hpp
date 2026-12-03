@@ -9,6 +9,7 @@
 #include "nav_msgs/msg/occupancy_grid.hpp"
 
 #include "dsp_interfaces/srv/path_cost.hpp"
+#include "dsp_interfaces/srv/path_costs.hpp"
 #include "dsp_interfaces/srv/set_goal.hpp"
 #include "std_srvs/srv/trigger.hpp"
 
@@ -20,6 +21,9 @@
 #include "dsl/gridcost.h"
 #include "dsl/grid3d.h"
 #include "dsl/grid3dconnectivity.h"
+
+#include "flat_search.hpp"
+#include "leg_cache.hpp"
 
 #include "octomap_msgs/msg/octomap.hpp"
 #include "octomap_msgs/conversions.h"
@@ -81,8 +85,10 @@ private:
     void buildPaddingOffsets();
     double effectiveCost(int idx) const;
     void syncGraphCosts();
-    // Writes one voxel's cost into graph_cost_ and the shared DSL grid cell.
+    // Writes one voxel's cost into graph_cost_ and the shared DSL grid cell, and records the change.
     void setGridCost(int idx, double cost);
+    // After a grid rebuild: lays the change log out for the new grid (old_cost: the old graph_cost_).
+    void carryOverChanges(const std::vector<double> &old_cost);
     // Fresh, lazily expanded search over grid_ (no persistent search graph is kept).
     std::unique_ptr<dsl::GridSearch<3>> makeSearch() const;
 
@@ -93,6 +99,12 @@ private:
     bool lookupRobotPosition(Eigen::Vector3d &wpos);
 
     void request_cost(const std::shared_ptr<dsp_interfaces::srv::PathCost::Request> req, std::shared_ptr<dsp_interfaces::srv::PathCost::Response> res);
+    // Path costs from one start to many stops and, optionally, between all stops. Parallel
+    // one-to-many searches on a snapshot of the grid costs (flat_search.hpp), answered from earlier
+    // searches where those are still exact (leg_cache.hpp). Runs in its own callback group, so it
+    // neither waits for map updates and path planning nor delays them.
+    void requestCosts(const std::shared_ptr<dsp_interfaces::srv::PathCosts::Request> req, std::shared_ptr<dsp_interfaces::srv::PathCosts::Response> res);
+    std::shared_ptr<const flat::CostGrid> costSnapshot();
     float path_distance(const nav_msgs::msg::Path path);
     float point_distance(geometry_msgs::msg::Point p0, geometry_msgs::msg::Point p1);
     bool setSG(dsl::GridSearch<3> &search, Eigen::Vector3d grid_start, Eigen::Vector3d grid_goal);
@@ -149,6 +161,8 @@ private:
     rclcpp::TimerBase::SharedPtr goal_publish_timer;
 
     rclcpp::Service<dsp_interfaces::srv::PathCost>::SharedPtr cost_srv_;
+    rclcpp::CallbackGroup::SharedPtr cost_group_;
+    rclcpp::Service<dsp_interfaces::srv::PathCosts>::SharedPtr costs_srv_;
     rclcpp::Service<dsp_interfaces::srv::SetGoal>::SharedPtr set_goal_srv_;
     rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr planning_failure_client_;
     rclcpp::TimerBase::SharedPtr ros2top_timer_;
@@ -199,7 +213,18 @@ private:
     double max_height_above_ground_ = 1.0e9;
     double default_floor_height_ = 0.0;
 
-
+    // Path-cost queries. Guarded by planning_mutex_: when which grid cost changed, and a copy of the
+    // costs for the searches (valid while cost_revision_ has not moved on).
+    ChangeLog changes_;
+    uint64_t cost_revision_ = 0;
+    std::shared_ptr<const flat::CostGrid> cost_snapshot_;
+    uint64_t cost_snapshot_revision_ = 0;
+    bool legs_outdated_ = false;  // the resolution changed: every kept leg is meaningless
+    // Only touched by requestCosts (its callback group runs one request at a time).
+    LegCache legs_;
+    std::vector<flat::OneToMany> searches_;  // one per thread; they keep their buffers
+    bool reuse_leg_costs_ = true;
+    int cost_query_threads_ = 4;
 
     // launch params
     const int DSP_OCCUPIED = 2000000000;
@@ -230,7 +255,8 @@ private:
     std::unique_ptr<tf2_ros::Buffer> tf_buffer;
 
     // Taken at every callback entry point (map, services, timers, start); the helpers they call
-    // assume it is already held, so never lock it again below an entry point.
+    // assume it is already held, so never lock it again below an entry point. requestCosts runs in
+    // a second thread and holds it only to look up kept legs and to copy the costs.
     std::mutex planning_mutex_;
 };
 

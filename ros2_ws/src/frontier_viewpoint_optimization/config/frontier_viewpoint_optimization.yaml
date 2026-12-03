@@ -1,0 +1,51 @@
+# Only for running the node on its own (launch/frontier_viewpoint_optimization.launch.py). The stack
+# uses P7_launch/config/basic.yaml and advanced.yaml, where every parameter is explained.
+frontier_viewpoint_optimization_node:
+  ros__parameters:
+    frontier_topic: /frontier_segments
+    octomap_topic: /octomap_binary_filtered
+    optimized_topic: /frontier_viewpoints
+    fov_marker_topic: /frontier_viewpoints/fov_markers
+    planning_voxel_size: 0.5
+
+    # Camera. The FOV values are only used until CameraInfo arrives.
+    camera_info_topic: /UAV/rgbd_camera/color/camera_info
+    horizontal_fov_deg: 90.5
+    vertical_fov_min_deg: -29.5
+    vertical_fov_max_deg: 29.5
+    min_range: 0.3
+    max_range: 10.0
+    sensor_offset_x: 0.128
+    sensor_offset_y: 0.0
+    sensor_offset_z: 0.015
+
+    candidate_minimum_offset: 0.5
+    candidate_maximum_offset: 7.0
+    candidate_anchor_spacing: 1.0
+    candidate_vertical_spacing: 1.0
+    candidate_shell_step: 0.75
+    candidate_maximum_pool: 3000
+    maximum_evaluations: 400
+    reachability_max_distance: 25.0
+    obstacle_clearance: 0.5
+    optimization_worker_count: 2
+    reuse_unchanged_results: true
+
+    frontier_area_weight: 3.0
+    new_volume_weight: 0.7
+    volume_unknown_depth_cap: 3.0
+    altitude_bias_weight: 0.25
+    altitude_reference_z: 3.0
+    altitude_excess_scale: 2.0
+    excessive_altitude_penalty_weight: 1.2
+
+    enable_candidate_refining: true
+    refinement_iterations: 2
+    refinement_uav_half_extent: 0.18
+    refinement_clearance_margin: 0.01
+    refinement_voxel_fraction: 0.42
+    refinement_yaw_step_deg: 10.0
+
+    draw_fov_markers: true
+    fov_marker_alpha: 0.45
+    enable_diagnostics: true

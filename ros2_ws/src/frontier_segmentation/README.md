@@ -1,12 +1,27 @@
 # frontier_segmentation (ROS 2 Jazzy)
 
-C++ ROS 2 node that extracts 3D frontier voxels from `octomap_msgs/msg/Octomap`, clusters them with 26-neighbour connectivity, splits oversized/elongated/non-compact clusters, publishes a custom `FrontierArray`, and visualizes each segment as a differently coloured `CUBE_LIST` Marker in RViz2.
+C++ ROS 2 node that extracts 3D frontier voxels from `octomap_msgs/msg/Octomap`, clusters them with 26-neighbour connectivity, splits oversized clusters (optionally also elongated and non-compact ones), publishes a custom `FrontierArray`, and visualizes each segment as a differently coloured `CUBE_LIST` Marker in RViz2.
 
 ## Build
 
 Set `octomap_topic` to the actual `octomap_msgs/msg/Octomap` topic from your mapper. The subscriber uses transient-local QoS; if your publisher is volatile, change the subscription QoS in the source to `rclcpp::QoS(1)`.
 
-The node compares each cumulative/full map with the previously received map and updates only the affected frontier segments when voxel states change. Known voxels are removed from an existing frontier, and newly discovered frontier voxels adjacent to it are added without re-segmenting the frontier. Splitting is considered only when voxels were added; if it produces multiple pieces, the piece whose centroid is closest to the previous frontier keeps its ID and all split pieces are marked `recent` for viewpoint optimization. New, unattached frontier components are segmented normally. The OctoMap frame must match `world_frame`; `sensor_frame`, `robot_frame`, and range parameters remain available for compatibility but are not used to decide which segments are updated.
+The node compares each cumulative/full map with the previously received map and updates only the affected frontier segments when voxel states change. Voxels that are no longer frontier voxels are removed from an existing frontier, and newly discovered frontier voxels adjacent to it are added without re-segmenting the frontier. Splitting is considered only when voxels were added; if it produces multiple pieces, the piece whose centroid is closest to the previous frontier keeps its ID and all split pieces are marked `recent` for viewpoint optimization. New, unattached frontier components are segmented normally. The OctoMap frame must match `world_frame`; `sensor_frame` and the range parameters remain available for compatibility but are not used to decide which segments are updated.
+
+## Batches
+
+With `on_demand: true` maps are only stored. Each `BatchRequest` (from `frontier_viewpoint_selection`) is answered with one `FrontierArray`, segmented on the first map received at or after `not_before`; if none arrives within a second, on the latest one. `batch_id`, `prefetch` and `origin` are copied from the request. Without `on_demand` every map is segmented and `origin` is the robot's position.
+
+## Floor holes
+
+Rays that graze the ground clear voxels of the OctoMap's floor layer, above all where the ground lies low inside its voxel. Such a hole borders unknown space (the ground below it) and would become a frontier. With `ground_evidence_topic` set, an unknown neighbour does not count if
+
+1. the LiDAR (the whole cloud, not only the camera image) hit a surface above it in its own column in at least `ground_min_scans` scans,
+2. that surface lies at terrain level (at most one voxel above the 20th percentile of the floor height map within 2 m),
+3. nothing is known two or more voxels below it in that column, so no ray ever got underneath,
+4. the frontier voxel itself is within one voxel of the measured ground of its own column.
+
+Real openings stay frontiers (nothing was measured there, or rays went below), and so does floor the camera has not seen. OctoMap itself is not changed. See `ground_evidence.hpp`.
 
 ### IntelliSense for C++ packages
 
@@ -46,9 +61,9 @@ Set `diagnostics: true` to log each approved segment's center and color, followe
 
 ## Algorithm notes
 
-A frontier voxel is a known-free voxel with at least one unknown 26-neighbour. Connected frontier voxels are recursively split by their largest PCA axis if they exceed voxel count, horizontal width, world-Z height, maximum 3D extent, in-plane elongation, or projected convexity thresholds. `surface_area_proxy = voxel_count * resolution^2`; it is a ranking proxy, not an exact mesh surface area.
+A frontier voxel is a known-free voxel with at least one unknown neighbour in its own layer or the one below, at most `max_frontier_height_above_ground` above the floor height map. Connected frontier voxels are recursively split by their largest PCA axis if they exceed the voxel count, horizontal width, world-Z height or maximum 3D extent thresholds; with `use_shape_splitting` (launch argument `shape_splitting:=true`) also the in-plane elongation or projected convexity thresholds. Elongation and convexity are published either way. `surface_area_proxy = voxel_count * resolution^2`; it is a ranking proxy, not an exact mesh surface area.
 
-The node obtains the robot origin in the world frame from TF (`world_frame` ← `robot_frame`) at the map timestamp and applies the min/max range there. If TF is unavailable, that map is skipped because robot-centered range filtering cannot be performed.
+The node obtains the robot origin in the world frame from TF (`world_frame` ← `robot_frame`) at the map timestamp and applies the minimum range there, and without `on_demand` also the maximum range. If TF is unavailable, that map is skipped.
 
 ## Commands
 

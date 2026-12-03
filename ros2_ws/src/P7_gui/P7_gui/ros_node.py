@@ -16,14 +16,18 @@ from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import Image, PointCloud2
 from sensor_msgs_py import point_cloud2
-from std_msgs.msg import String, UInt32
+from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from visualization_msgs.msg import Marker, MarkerArray
 
 try:
-    from frontier_viewpoint_optimizer.msg import OptimizedFrontierArray
+    from frontier_viewpoint_optimization.msg import OptimizedFrontierArray
 except ImportError:  # GUI still works without the frontier message package
     OptimizedFrontierArray = None
+try:
+    from frontier_segmentation.msg import BatchRequest
+except ImportError:
+    BatchRequest = None
 
 
 def _stamp_seconds(stamp):
@@ -86,7 +90,8 @@ class GuiNode(Node):
         self.create_subscription(Odometry, self.odom_topic, self._odom_cb, qos_profile_sensor_data)
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self.create_subscription(UInt32, self.batch_topic, self._batch_cb, latched)
+        if BatchRequest is not None:
+            self.create_subscription(BatchRequest, self.batch_topic, self._batch_cb, latched)
         if OptimizedFrontierArray is not None:
             self.create_subscription(OptimizedFrontierArray, self.viewpoints_topic, self._viewpoints_cb, latched)
         self.create_subscription(Image, self.topdown_prefix + '/image', self._topdown_image_cb, latched)
@@ -268,8 +273,10 @@ class GuiNode(Node):
             self.samples.append((p.x, p.y, p.z, dt, stamp))
 
     def _batch_cb(self, msg):
+        if msg.prefetch:  # computed in advance while approaching a goal; no decision
+            return
         with self.lock:
-            self.batch_ids.add(msg.data)
+            self.batch_ids.add(msg.id)
 
     def _viewpoints_cb(self, msg):
         points = [(v.viewpoint.pose.position.x, v.viewpoint.pose.position.y) for v in msg.viewpoints]

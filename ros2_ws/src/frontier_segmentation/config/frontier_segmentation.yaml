@@ -12,6 +12,7 @@ frontier_segmentation:
     max_height_m: 8.0
     max_extent_m: 15.0
     # top_exclusion_layers: 3
+    use_shape_splitting: false       # true: also split by the next two
     max_elongation_ratio: 4.0
     min_convexity_ratio: 0.45
     min_range_m: 0.2

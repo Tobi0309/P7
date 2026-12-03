@@ -1,0 +1,19 @@
+# Path costs through known free space on DSP's current map: from one start to many stops and,
+# optionally, between all pairs of stops. Same cost and distance as PathCost.
+geometry_msgs/Point start
+geometry_msgs/Point[] stops
+# Also fill pair_cost / pair_distance.
+bool pairwise
+---
+# false: nothing could be computed (no map yet); the arrays are empty.
+bool success
+string message
+# start -> stops[i]: grid cost and path length [m]. cost -1: no route.
+float64[] cost
+float64[] distance
+# stops[i] -> stops[j] at index i * n + j (symmetric, 0 on the diagonal). Empty unless pairwise.
+float64[] pair_cost
+float64[] pair_distance
+# Legs answered from earlier searches / searched for this request.
+uint32 reused
+uint32 computed

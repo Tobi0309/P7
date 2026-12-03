@@ -12,6 +12,7 @@ from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node, SetParameter
+from launch_ros.parameter_descriptions import ParameterValue
 
 from P7_launch.stack_config import load_stack_config
 from P7_launch.ros2top_launch import register_process
@@ -30,6 +31,12 @@ def generate_launch_description():
         'use_sim_time',
         default_value='false',
         description='Use simulated time.',
+    )
+    shape_splitting_argument = DeclareLaunchArgument(
+        'shape_splitting',
+        default_value='false',
+        description='Also split frontiers by shape: max_elongation_ratio and min_convexity_ratio '
+                    '(advanced.yaml). Viewpoint sampling uses the shape either way.',
     )
 
     with open(p7_share / 'urdf' / 'holybro_x500v2_drone.urdf') as urdf_file:
@@ -51,16 +58,19 @@ def generate_launch_description():
         executable='frontier_segmentation_node',
         name='frontier_segmentation',
         output='log',
-        parameters=[config.params('frontier_segmentation')],
+        parameters=[
+            config.params('frontier_segmentation'),
+            {'use_shape_splitting': ParameterValue(LaunchConfiguration('shape_splitting'), value_type=bool)},
+        ],
     )
 
-    frontier_viewpoint_optimizer = Node(
-        package='frontier_viewpoint_optimizer',
-        executable='frontier_viewpoint_optimizer_node',
-        name='frontier_viewpoint_optimizer',
+    frontier_viewpoint_optimization = Node(
+        package='frontier_viewpoint_optimization',
+        executable='frontier_viewpoint_optimization_node',
+        name='frontier_viewpoint_optimization',
         output='log',
         # Viewpoints only inside [floor + min_height, floor + max_height] (floor height map).
-        parameters=[config.params('frontier_viewpoint_optimizer')],
+        parameters=[config.params('frontier_viewpoint_optimization')],
     )
 
     frontier_viewpoint_selection = Node(
@@ -74,11 +84,12 @@ def generate_launch_description():
     return LaunchDescription(
         [
             use_sim_time_argument,
+            shape_splitting_argument,
             SetParameter(name='use_sim_time', value=LaunchConfiguration('use_sim_time')),
             rviz_config_argument,
             rviz,
             frontier_segmentation,
-            frontier_viewpoint_optimizer,
+            frontier_viewpoint_optimization,
             frontier_viewpoint_selection,
             # ros2top: rviz2 is prebuilt, so it is registered by PID from here.
             *register_process(rviz, '/rviz', 'RViz for frontier exploration'),

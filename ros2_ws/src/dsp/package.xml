@@ -37,6 +37,9 @@
   <exec_depend>octomap</exec_depend>
 
   <depend>tf2_geometry_msgs</depend>
+  <depend>P7_voxel_grid</depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
 
    <member_of_group>rosidl_interface_packages</member_of_group>
  <test_depend>ament_lint_auto</test_depend>

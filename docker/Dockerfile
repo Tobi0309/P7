@@ -116,7 +116,8 @@ RUN cd Livox-SDK2/build && \
     make install && \
     ldconfig
 
-# Install DSL dependency required by DSP (D*+ planner)
+# Install DSL dependency required by DSP (D*+ planner). Its CMakeLists.txt forces -g -O, which would
+# override the Release flags.
 WORKDIR /root
 
 RUN git clone https://github.com/jhu-asco/dsl.git && \
@@ -126,9 +127,10 @@ RUN git clone https://github.com/jhu-asco/dsl.git && \
         -e 's/assert(height > 0);/assert(height != nullptr);/' \
         -e 's/assert(width > 0);/assert(width != nullptr);/' \
         lib/utils.cc && \
+    sed -i 's/ADD_DEFINITIONS(-g -O /ADD_DEFINITIONS(/' CMakeLists.txt && \
     mkdir -p build && \
     cd build && \
-    cmake .. && \
+    cmake -DCMAKE_BUILD_TYPE=Release .. && \
     make -j2 && \
     make install && \
     ldconfig && \

@@ -361,7 +361,7 @@ class MainWindow(QMainWindow):
     # Executables of complete.launch.py that must not run twice (two FAST-LIOs / OctoMaps make DSP
     # rebuild its graph on every map and publish conflicting odometry).
     STACK_EXECUTABLES = ('fastlio_mapping', 'octomap_server_node', 'dsp', 'ego_planner_node',
-                         'frontier_segmentation_node', 'frontier_viewpoint_optimizer_node',
+                         'frontier_segmentation_node', 'frontier_viewpoint_optimization_node',
                          'frontier_viewpoint_selection_node')
     STOP_TIMEOUT_MS = 20000
 

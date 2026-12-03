@@ -12,7 +12,7 @@
 #     P7_launch/stack_config.py. P7_launch is not symlink-installed: rebuild P7_launch
 #     (colcon build --packages-select P7_launch) after editing.
 #
-# Sections:  flight_height | frontier_segmentation | frontier_viewpoint_optimizer |
+# Sections:  flight_height | frontier_segmentation | frontier_viewpoint_optimization |
 #            frontier_viewpoint_selection | dsp | ego_planner | human_detection
 # =================================================================================================
 
@@ -46,34 +46,36 @@ frontier_segmentation:
   # reliable frontiers, but narrow gaps and small edges disappear (and their voxels are only
   # reconsidered when the map next to them changes). Clusters under 2x this are never split.
   min_frontier_voxels: 10
-  # A cluster is split along its main axis when its length/width ratio exceeds this. The most
-  # common split trigger for long strips (e.g. along a tree line). Lower: more, shorter goals.
-  max_elongation_ratio: 4.0
   # A cluster is split when the DIAGONAL of its x/y bounding box exceeds this (12 m ~ a
   # 8.5 x 8.5 m square). Lower: smaller, more local goals on large open edges.
   max_width_m: 12.0
+  # Splitting by shape (elongation, convexity) is off; launch with shape_splitting:=true to turn it
+  # on (limits in advanced.yaml). Viewpoint sampling uses the shape either way.
 
 
 # -------------------------------------------------------------------------------------------------
-# Frontier viewpoint optimizer: finds, per frontier, the camera pose that sees it best.
+# Frontier viewpoint optimization: finds, per frontier, the camera pose that sees it best.
 #   score = frontier_area_weight * visible_area
-#         + new_volume_weight * min(unknown_volume_behind, 2 * visible_area)
+#         + new_volume_weight * unknown_volume_behind
 #         - altitude_bias_weight * max(0, height_above_ground - average_height)
-# A frontier voxel only counts as seen if every cell on the line of sight is known free.
+# Area: every frontier voxel in the camera image whose line of sight is known free counts 0.25 m^2.
+# Volume: every unknown voxel on the extensions of those lines of sight counts once, 0.125 m^3.
 # -------------------------------------------------------------------------------------------------
-frontier_viewpoint_optimizer:
+frontier_viewpoint_optimization:
   # Weight on visible frontier area [per m^2]. The main term of the score.
   frontier_area_weight: 3.0
-  # Weight on unknown volume behind the frontier. Adds at most ~30 % on top of the area term.
+  # Weight on unknown volume behind the frontier [per m^3]. There are typically 0-3 m^3 per visible
+  # m^2 (up to 3 m deep, see volume_unknown_depth_cap), so with 0.7 it adds roughly 0-70 % to the
+  # area term and is what tells a thin gap from the edge of a large unexplored region.
   new_volume_weight: 0.7
   # Penalty per metre above average_height. Strong for small frontiers (score ~11 for 10 voxels),
   # weak for big ones. Higher: viewpoints stay closer to the preferred height.
   altitude_bias_weight: 2.0
   # Camera range used for scoring. Should match the 10 m ray length of the coverage OctoMap.
   max_range: 10.0
-  # Straight-line radius around the drone in which viewpoints must be reachable through known
-  # free space. Frontiers with all candidates beyond it get NO viewpoint: a hard exploration
-  # horizon. Higher: more distant frontiers, more compute per batch.
+  # Exploration horizon (straight line). Frontiers that no viewpoint within this distance of the drone
+  # could see (this + max_range) are skipped, unless no other frontier has a viewpoint. Higher: more
+  # distant frontiers, more compute per batch.
   reachability_max_distance: 25.0
 
 
@@ -97,18 +99,16 @@ frontier_viewpoint_selection:
   gaussian_mean_mode: fixed
   gaussian_weight: 250.0
   gaussian_sigma_xy: 20.0
-  # Route search: pairwise DSP costs are requested between the best N viewpoints (N*(N-1)
-  # edges, 56 for 8) before a goal is committed. The drone hovers while they come in
-  # (~5-15 s for 8). Lower: faster decisions, shorter look-ahead. <= 1: plain one-step choice.
-  pairwise_cost_candidates: 4
-  # Upper bound on that wait; after it the goal is committed with the costs known so far.
-  route_initial_pairwise_wait_seconds: 20.0
   # Arrival: position AND yaw must be held this close. If the controller cannot reach the yaw,
   # the drone never "arrives" and waits navigation_no_progress_timeout_seconds instead.
   arrival_position_tolerance: 0.5
   arrival_yaw_tolerance_deg: 10.0
-  # Dwell after arrival so the map can take in what the camera sees, before the next batch.
-  observation_settle_seconds: 2.0
+  # The next goal is decided on the first map received this long after arrival, so that it shows
+  # what the camera sees there (0.1 s per LiDAR scan). Raise it if frontiers in view appear late.
+  observation_settle_seconds: 0.3
+  # This close to the goal (at most 60 % of the leg) the next batch is computed in advance, with the
+  # goal as its starting point. On arrival only what has changed since is left to do. 0: off.
+  prefetch_distance_m: 3.0
   # A goal without progress for this long is abandoned (and put on cooldown).
   navigation_no_progress_timeout_seconds: 50.0
   # Reached / failed goals are skipped for this long (by frontier id).

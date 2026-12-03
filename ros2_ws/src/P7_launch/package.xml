@@ -13,7 +13,7 @@
   <exec_depend>octomap_server</exec_depend>
   <exec_depend>dsp</exec_depend>
   <exec_depend>ego_planner</exec_depend>
-  <exec_depend>frontier_viewpoint_optimizer</exec_depend>
+  <exec_depend>frontier_viewpoint_optimization</exec_depend>
   <exec_depend>frontier_viewpoint_selection</exec_depend>
   <exec_depend>robot_state_publisher</exec_depend>
   <exec_depend>rviz2</exec_depend>

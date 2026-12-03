@@ -19,6 +19,7 @@ find_package(visualization_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(P7_voxel_grid REQUIRED)  # dense voxel grid (header-only)
 
 add_executable(topdown_map_node src/topdown_map_node.cpp)
 target_compile_features(topdown_map_node PUBLIC cxx_std_17)
@@ -33,8 +34,8 @@ target_link_libraries(floor_height_map_node ${OCTOMAP_LIBRARIES})
 ament_target_dependencies(floor_height_map_node rclcpp octomap_msgs sensor_msgs)
 
 # ros2top registration (CPU/RAM/GPU monitoring)
-target_link_libraries(topdown_map_node ros2top::ros2top)
-target_link_libraries(floor_height_map_node ros2top::ros2top)
+target_link_libraries(topdown_map_node ros2top::ros2top P7_voxel_grid::P7_voxel_grid)
+target_link_libraries(floor_height_map_node ros2top::ros2top P7_voxel_grid::P7_voxel_grid)
 
 install(TARGETS topdown_map_node floor_height_map_node DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY config DESTINATION share/${PROJECT_NAME})

@@ -14,14 +14,16 @@ import os
 import yaml
 from ament_index_python.packages import get_package_share_directory
 
-SECTIONS = ('flight_height', 'floor_height_map', 'frontier_segmentation', 'frontier_viewpoint_optimizer',
+SECTIONS = ('flight_height', 'floor_height_map', 'frontier_segmentation', 'frontier_viewpoint_optimization',
             'frontier_viewpoint_selection', 'dsp', 'ego_planner', 'traj_server', 'human_detection')
 
-# Parameters filled in from flight_height; setting them in a file is an error.
+# Parameters filled in from flight_height and from other nodes' sections; setting them in a file is
+# an error.
 _DERIVED = {
     'dsp': ('optimal_voxel_height', 'floor_height_topic', 'min_height_above_ground', 'max_height_above_ground'),
-    'frontier_viewpoint_optimizer': ('floor_height_topic', 'min_height_above_ground', 'max_height_above_ground',
-                                     'preferred_height_above_ground', 'altitude_reference_z'),
+    'frontier_viewpoint_optimization': ('floor_height_topic', 'min_height_above_ground', 'max_height_above_ground',
+                                        'preferred_height_above_ground', 'altitude_reference_z',
+                                        'max_volume_height_above_ground', 'obstacle_clearance'),
     'frontier_segmentation': ('floor_height_topic', 'max_frontier_height_above_ground'),
     'ego_planner': ('grid_map/map_size_z',),
 }
@@ -63,7 +65,7 @@ class StackConfig:
             merged = {**advanced[name], **basic[name]}
             derived = set(merged) & set(_DERIVED.get(name, ()))
             if derived:
-                raise ValueError(f'{name}: {sorted(derived)} are set from flight_height; remove them.')
+                raise ValueError(f'{name}: {sorted(derived)} are derived by the launch; remove them.')
             self._sections[name] = merged
 
         self.flight = self._flight_height(self._sections['flight_height'])
@@ -104,11 +106,14 @@ class StackConfig:
         if section == 'dsp':
             params.update(optimal_voxel_height=h['dsp_optimal_voxel_height'], floor_height_topic=floor_topic,
                           min_height_above_ground=h['min_height'], max_height_above_ground=h['max_height'])
-        elif section == 'frontier_viewpoint_optimizer':
+        elif section == 'frontier_viewpoint_optimization':
             params.update(floor_height_topic=floor_topic, min_height_above_ground=h['min_height'],
                           max_height_above_ground=h['max_height'],
                           preferred_height_above_ground=h['average_height'],
-                          altitude_reference_z=h['average_height'])
+                          altitude_reference_z=h['average_height'],
+                          max_volume_height_above_ground=h['max_frontier_height'],
+                          # Viewpoints DSP could never route to are not proposed.
+                          obstacle_clearance=float(self._sections['dsp'].get('obstacle_padding', 0.5)))
         elif section == 'frontier_segmentation':
             params.update(floor_height_topic=floor_topic, max_frontier_height_above_ground=h['max_frontier_height'])
         elif section == 'ego_planner':

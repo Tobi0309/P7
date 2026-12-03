@@ -1,7 +1,7 @@
 #pragma once
 
 #include <dsp_interfaces/srv/path_cost.hpp>
-#include <frontier_viewpoint_optimizer/msg/optimized_frontier_array.hpp>
+#include <frontier_viewpoint_optimization/msg/optimized_frontier_array.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -32,8 +32,8 @@ public:
 private:
     using Clock = std::chrono::steady_clock;
     using Vector = Eigen::Vector3d;
-    using View = frontier_viewpoint_optimizer::msg::OptimizedFrontier;
-    using Array = frontier_viewpoint_optimizer::msg::OptimizedFrontierArray;
+    using View = frontier_viewpoint_optimization::msg::OptimizedFrontier;
+    using Array = frontier_viewpoint_optimization::msg::OptimizedFrontierArray;
     using PathCost = dsp_interfaces::srv::PathCost;
     using Trigger = std_srvs::srv::Trigger;
     using PairKey = std::array<int64_t, 6>;

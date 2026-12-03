@@ -12,6 +12,7 @@
   <depend>rclcpp</depend>
 
   <depend>ros2top</depend>
+  <depend>P7_voxel_grid</depend>
   <depend>octomap</depend>
   <depend>octomap_msgs</depend>
   <depend>nav_msgs</depend>
